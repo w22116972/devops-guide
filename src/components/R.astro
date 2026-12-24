@@ -1,0 +1,46 @@
+---
+/** Spaced-review question: tests `from` again in a different situation. */
+import { inline } from '../lib/questions';
+
+interface Props {
+  id: string;
+  from: string;
+  q: string;
+}
+const { id, from, q } = Astro.props;
+---
+
+<section class="q q-review" id={id} data-qid={id}>
+  <div class="q-head not-content">
+    <a class="q-id" href={`#${id}`}>
+      {id}
+    </a>
+    <span class="q-tag">
+      換情境驗證 <span set:html={inline(from)} />
+    </span>
+    <span class="q-state" data-state></span>
+  </div>
+  <h3 class="q-q" set:html={inline(q)} />
+  <details class="q-answer">
+    <summary>先說出你的答案，再看參考答案</summary>
+    <div class="q-body">
+      <slot />
+    </div>
+    <div class="q-rate not-content">
+      <div class="q-buttons" role="group" aria-label={`${id} 自評`}>
+        <button type="button" data-rate="right" aria-pressed="false">
+          答對
+        </button>
+        <button type="button" data-rate="partial" aria-pressed="false">
+          部分答對
+        </button>
+        <button type="button" data-rate="wrong" aria-pressed="false">
+          答錯
+        </button>
+        <button type="button" data-rate="unknown" aria-pressed="false">
+          不知道
+        </button>
+      </div>
+    </div>
+  </details>
+</section>

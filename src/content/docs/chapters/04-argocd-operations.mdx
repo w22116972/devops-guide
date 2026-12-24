@@ -1,0 +1,366 @@
+---
+title: 04 · Argo CD 故障排查與災難復原
+description: 卡在刪除、sync 失敗、回滾的陷阱、有資料庫時的回滾，以及 Argo CD 本身的重建與升級。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+這章模擬值班：App 刪不掉、CRD 裝不上、需要在事故中回滾，或 Argo CD 自己不見了。共同主軸是 **「Git 是事實來源」這句話在哪些情況下不夠用**。
+
+## 知識地圖
+
+```mermaid
+flowchart LR
+  accTitle: 回滾時哪些狀態回得去
+  accDescr: Git revert 可以還原 Kubernetes 設定，但資料庫 schema、已寫入的資料、外部系統與被手動建立的 Secret 不會隨之還原。
+  r["git revert"]:::ext --> k["Kubernetes 物件<br/>可還原"]:::node
+  r -.-> db[("DB schema 與資料<br/>不會還原")]:::fail
+  r -.-> ex["外部系統、已送出的訊息<br/>不會還原"]:::fail
+  r -.-> s["不在 Git 的 Secret<br/>不會還原"]:::fail
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- ARGO-05 的 self-heal、ARGO-07 的 wave 與 hook。
+- Kubernetes finalizer 的運作：物件有 finalizer 時，刪除只會標記 `deletionTimestamp`。
+
+## 問題樹
+
+<Tree chapter="04-argocd-operations" />
+
+## 問答
+
+<Q
+  id="AOPS-01"
+  level="4"
+  bloom="Analyze"
+  goal="能否先找出誰該移除 finalizer，再決定是否強制處理"
+  q="一個 Application 卡在 Deleting 已經兩小時。同事說「把 finalizer patch 掉就好」。你同意嗎？"
+  en="An Application has been stuck in Deleting for two hours. A teammate says to just remove the finalizer. Do you agree?"
+  hint="finalizer 是一個承諾：「刪除之前，有人必須先做完某件事」。那件事是什麼？"
+  right="AOPS-02｜處理得當。接著是寫入失敗的情況。"
+  partial="AOPS-02｜你知道要先查原因。記得說明強制移除後留下什麼。繼續。"
+  wrong="移除 finalizer 會讓 Application 消失，畫面看起來好了。但它管理的 Deployment、LoadBalancer、PVC 現在由誰負責？"
+  unknown="FLEET-03｜先複習 resources-finalizer 在刪除 App 時的作用。"
+>
+
+#### 面試回答
+
+先不要。finalizer 表示 Argo CD 還沒清完資源，直接拿掉會留下沒人管的孤兒資源，例如仍在計費的 LoadBalancer。我會先找出卡在哪個資源：可能是子資源自己也有 finalizer、它的 controller 已先被刪掉、目標叢集連不上，或 PreDelete hook 失敗。修好原因，刪除會自動繼續。只有在確認叢集已經不存在，或願意手動清理時，才移除 finalizer。
+
+#### 深入解析
+
+| 原因                             | 證據                                              | 處理                            |
+| -------------------------------- | ------------------------------------------------- | ------------------------------- |
+| CR 的 operator 先被刪            | CR 有 `deletionTimestamp`，但沒有 controller 在跑 | 暫時裝回 operator，讓它完成清理 |
+| 目標叢集已不存在                 | 連線狀態為 0，且確定已退役                        | 此時移除 finalizer 合理         |
+| PreDelete / PostDelete hook 失敗 | App 有 `DeletionError` condition                  | 修 hook，或刪掉失敗的 hook 資源 |
+| Namespace 卡住                   | namespace status 指出某個 API 無法列舉            | 修復失效的 APIService           |
+
+第一項最常見：同一個 App 同時含有 operator 和它的 CR，刪除順序錯了就會死鎖。設計上應該把 operator 與 CR 放在不同 App，或用 sync wave 讓 CR 先被刪除（prune 時高 wave 先刪）。
+
+#### 實務範例
+
+```bash
+kubectl get app my-app -n argocd -o jsonpath='{.status.conditions}'
+# 找出目標 namespace 裡所有正在等待刪除的物件
+kubectl api-resources --verbs=list --namespaced -o name \
+  | xargs -n1 -I{} kubectl get {} -n my-ns -o json --ignore-not-found \
+  | jq -r '.items[]? | select(.metadata.deletionTimestamp) | "\(.kind)/\(.metadata.name) \(.metadata.finalizers)"'
+```
+
+#### 取捨與限制
+
+若決定強制移除，先列出 App 的 `status.resources` 存檔，那是之後手動清理的唯一清單。
+
+</Q>
+
+<Q
+  id="AOPS-02"
+  parent="AOPS-01"
+  level="4"
+  bloom="Analyze/Evaluate"
+  needs="server-side apply"
+  goal="由錯誤訊息推到機制，再比較三種 apply 方式的風險"
+  q="安裝某個 operator 時，它的 CRD sync 失敗：`metadata.annotations: Too long: must have at most 262144 bytes`。但 Git 裡沒有任何很長的 annotation。原因是什麼？`Replace=true` 是好解法嗎？"
+  en="A CRD sync fails with 'annotations: Too long: must have at most 262144 bytes', yet the manifest has no long annotation. Why? Is Replace=true a good fix?"
+  hint="client-side `kubectl apply` 需要記住「上次套用的內容」。它把這份資料存在哪裡？"
+  right="AOPS-03｜機制清楚。來一題需要綜合判斷的 sync 卡住。"
+  partial="AOPS-03｜知道要用 server-side apply 就可以處理大部分情況，但要能說明 Replace 的風險。"
+  wrong="訊息說的 annotation 不是你寫的，是工具加上去的。哪個工具會把整份 manifest 塞進 annotation？"
+  unknown="執行 `kubectl get deploy X -o yaml`，找 `last-applied-configuration`。想想它的大小跟什麼有關，再回答。"
+>
+
+#### 面試回答
+
+client-side apply 會把整份 manifest 存進 `last-applied-configuration` annotation，用來做下次的三方合併。大型 CRD 加上去就超過 annotation 總量 262,144 bytes 的上限。首選是 server-side apply，它用 managedFields 記錄欄位擁有權，不需要這個 annotation。`Replace=true` 也能避開，但它是整份取代，會蓋掉其他 controller 寫的欄位；搭配 `Force=true` 還會刪除重建，對 CRD 來說會連同所有 CR 一起刪掉。
+
+#### 深入解析
+
+| 方式              | 記錄在哪        | 其他人寫的欄位         | 風險                                             |
+| ----------------- | --------------- | ---------------------- | ------------------------------------------------ |
+| Client-side apply | annotation      | 保留（三方合併）       | 大小限制                                         |
+| Server-side apply | `managedFields` | 保留；衝突時需決定誰贏 | Argo CD 固定用 `--force-conflicts`，會搶走擁有權 |
+| Replace           | 無              | 移除                   | 覆蓋；與 Force 併用會刪除重建                    |
+
+延伸的坑：Argo CD 中 `Replace=true` 的優先權高於 `ServerSideApply=true`，兩個都設時實際執行的是 Replace。
+
+另一個相鄰的問題：CR 和 CRD 在同一個 sync 時，dry-run 會因 CRD 尚未存在而失敗。解法是 `SkipDryRunOnMissingResource=true`，或把 CRD 拆到先部署的 App。
+
+#### 實務範例
+
+```yaml
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: ServerSideApply=true # 只對這個 CRD 啟用
+```
+
+#### 取捨與限制
+
+全域啟用 server-side apply 前要先測試：從 client-side 轉換時，欄位擁有權會改變，且會自動使用 server-side diff，增加 API server 請求。
+
+</Q>
+
+<Q
+  id="AOPS-03"
+  parent="AOPS-02"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-07、AOPS-02"
+  goal="在證據不足時列出假設、排序並逐一驗證"
+  q="App 狀態是 `Syncing` 已 25 分鐘，UI 顯示 `waiting for healthy state of apps/Deployment/api`。新 Pod 是 Pending。請說出你的假設和驗證順序。"
+  en="An app has been Syncing for 25 minutes, 'waiting for healthy state of apps/Deployment/api', and new Pods are Pending. What are your hypotheses, and in what order do you check them?"
+  hint="Pending 代表 Pod 還沒被排到節點上，或 volume 還沒就緒。這是 Argo CD 的問題嗎？"
+  right="AOPS-04｜你沒有急著怪 Argo CD。現在服務受影響，要回滾。"
+  partial="AOPS-04｜排查方向正確。接下來時間緊迫，選擇回滾。"
+  wrong="重啟 Argo CD 不會讓 Pod 被排程。先讀訊息：Argo CD 在等誰？那個元件又在等什麼？"
+  unknown="把等待鏈寫下來：Argo CD 等 Deployment，Deployment 等 Pod，Pod 等 ＿＿＿。最後一格去哪裡找答案？"
+>
+
+#### 面試回答
+
+Argo CD 只是在等，真正要查的是 Pod 為什麼 Pending。我先看 `kubectl describe pod` 的 events，成本最低、資訊最多。假設依機率是：資源不足且 autoscaler 沒擴、ResourceQuota 用完、affinity 或 taint 不符合、PVC 綁不上。接著比對這次 commit 改了什麼，例如 request 變大。確認原因後，再決定修正或中止 sync 並回滾。
+
+#### 深入解析
+
+**同一個現象，不同的證據：**
+
+| Events 訊息                            | 指向                    | 還要交叉驗證                                           |
+| -------------------------------------- | ----------------------- | ------------------------------------------------------ |
+| `Insufficient cpu/memory`              | 容量不足                | autoscaler log：是達到上限、沒有合適機型，還是正在擴？ |
+| 完全沒有新 Pod                         | quota 或 admission 拒絕 | ReplicaSet 的 events，不是 Pod 的                      |
+| `had volume node affinity conflict`    | PV 在別的可用區         | 該可用區還有沒有容量                                   |
+| `didn't match pod anti-affinity rules` | rollout 需要額外節點    | `maxSurge` 與節點數                                    |
+
+最後一項是很好的設計題：硬性的 anti-affinity（每節點一個）加上 `maxSurge: 1`、`maxUnavailable: 0`，當副本數等於節點數時，新 Pod **永遠**排不上去。平常沒事，一更新就死鎖。
+
+不要只因為 25 分鐘就判定故障；Deployment 的 `progressDeadlineSeconds` 預設 600 秒，超過後 health 會變 Degraded，sync 會失敗。仍顯示等待，可能是期限被調長，或 rollout 仍有進展，需要確認。
+
+#### 常見誤解
+
+直接按 Terminate 再 Sync 一次：沒有排除原因，只會再等一次，還會遺失現場的時間資訊。
+
+</Q>
+
+<Q
+  id="AOPS-04"
+  parent="AOPS-03"
+  level="4"
+  bloom="Evaluate"
+  needs="ARGO-05、AOPS-03"
+  goal="分辨 Argo CD rollback 與 git revert，並理解 auto-sync 的互動"
+  q="production 出事，值班同事在 Argo CD UI 按了 Rollback，服務恢復了。兩分鐘後又壞掉。發生什麼事？正確做法是什麼？"
+  en="On-call clicked Rollback in the Argo CD UI and the service recovered, then broke again two minutes later. What happened, and what should they have done?"
+  hint="按下 Rollback 之後，Git 裡的內容是什麼？誰在負責讓叢集等於 Git？"
+  right="AOPS-05｜如果這次發布還包含資料庫 migration，revert 就夠了嗎？"
+  partial="AOPS-05｜你知道要改 Git。也要說明緊急時如何兼顧速度。再加上資料庫。"
+  wrong="不是「新版又自動部署了一次」這麼單純。說清楚：**哪個設定**讓它重新部署？"
+  unknown="ARGO-05｜回到 self-heal 與 auto-sync 的作用。"
+>
+
+#### 面試回答
+
+UI 的 Rollback 只把叢集改回舊版，Git 仍是壞的版本，因此 App 變成 OutOfSync；auto-sync 又把壞版本部署回來。正確做法是 `git revert`，讓事實來源也回到舊版。如果 review 流程來不及，就先停用 auto-sync、立即 rollback，再馬上補 revert，最後重新啟用。事後要檢討為什麼 Git 路徑比較慢，讓下次不需要繞過。
+
+#### 深入解析
+
+各版本行為要分清楚：傳統上，開啟 auto-sync 的 App **不能**直接執行 rollback；所以同事很可能先暫停了 auto-sync，而父 App 或 ApplicationSet 又把設定改了回來。較新版另有 rollback-aware automated sync（`argocd-cm` 的 `application.rollbackAwareAutoSyncEnabled`，預設關閉）：回滾後 auto-sync 會跳過那個壞版本，直到帶有 resume trailer 的 commit 出現。先確認你的版本與設定，再決定 runbook 怎麼寫。
+
+ApplicationSet 產生的 App 特別容易踩雷：在 App 上直接改 `syncPolicy` 會被 ApplicationSet controller 還原。要事先在 ApplicationSet 用 `ignoreApplicationDifferences` 忽略該欄位，否則事故當下連暫停都做不到。
+
+Argo CD 能回滾的版本也有限：`revisionHistoryLimit` 預設保留 10 筆，selective sync 也不會寫入歷史。
+
+#### 實務範例
+
+Runbook 應寫成一段可直接執行的步驟，並註明「App 由 ApplicationSet 管理時，暫停要改哪裡」。平時演練一次，確認權限足夠。
+
+#### 取捨與限制
+
+緊急時允許直接改叢集，不是違反 GitOps；**沒有把變更補回 Git** 才是。
+
+</Q>
+
+<Q
+  id="AOPS-05"
+  parent="AOPS-04"
+  level="5"
+  bloom="Evaluate"
+  needs="AOPS-04"
+  goal="理解程式與 schema 的相容視窗，並能在無法回滾時選擇其他策略"
+  q="v2 的 PreSync Job 已把 `users.name` 欄位拆成 `first_name` 和 `last_name`，並刪除 `name`。v2 上線後錯誤率 30%，你要 revert 到 v1 嗎？"
+  en="v2's PreSync Job split users.name into two columns and dropped name. v2 shows a 30% error rate. Do you revert to v1?"
+  hint="v1 啟動後的第一個查詢是什麼？"
+  right="AOPS-06｜你看出 Git 還原不了資料庫（正確的 migration 設計在 CD-04）。那 Argo CD 自己毀損時，還有什麼不在 Git？"
+  partial="CD-04｜你知道 v1 會壞。接著學習如何讓每一步都可回滾。"
+  wrong="revert 會讓 Kubernetes 回到 v1，但資料庫不會。v1 查 `name` 欄位時會怎樣？錯誤率會變成多少？"
+  unknown="AOPS-04｜先確認 git revert 會還原哪些東西，不會還原哪些。"
+>
+
+#### 面試回答
+
+不能直接 revert。v1 需要 `name` 欄位，而它已被刪除，錯誤率會從 30% 變成接近 100%。眼前我會先看 30% 的錯誤是什麼：若是特定路徑，用 feature flag 關掉，或 fix forward。如果一定要回 v1，得先加回 `name` 欄位並由兩個新欄位回填。根本問題是把破壞性的 schema 變更跟程式放在同一次發布，應該用 expand and contract。
+
+#### 深入解析
+
+決策應比較每個選項的**最壞結果與所需時間**：
+
+| 選項                     | 時間         | 最壞結果                            |
+| ------------------------ | ------------ | ----------------------------------- |
+| Revert 程式              | 分鐘         | 全面失敗                            |
+| 關閉 feature flag        | 秒           | 只有部分功能不可用，前提是有做 flag |
+| Fix forward              | 數十分鐘以上 | 修錯，延長事故                      |
+| 補回欄位 + 回填 + revert | 視資料量     | 大表加欄位或回填造成鎖與延遲        |
+| 從備份還原               | 小時         | 遺失 v2 上線後寫入的資料            |
+
+還有一個隱藏問題：v2 部署後新寫入的資料只有新欄位。回填時要把這些也涵蓋，否則回到 v1 後會有使用者沒有名字。
+
+另外，PreSync 在新 Pod 啟動**之前**就執行，而舊 v1 Pod 仍在服務。所以刪除欄位的那一刻，v1 就已經開始出錯了，跟 v2 有沒有問題無關。
+
+#### 常見誤解
+
+「有備份就能回滾」：備份解決的是遺失，不是回滾。還原會丟掉之後的寫入。
+
+</Q>
+
+<Q
+  id="AOPS-06"
+  parent="AOPS-05"
+  level="5"
+  bloom="Create"
+  needs="FLEET-01、AOPS-04"
+  goal="找出不在 Git 的狀態，並設計不依賴 Argo CD 的復原路徑"
+  q="中央 Argo CD 所在的叢集完全毀損。「反正都在 Git 裡，重裝就好」——這句話哪裡不對？你的復原計畫是什麼？"
+  en="The cluster hosting your central Argo CD is destroyed. 'Everything is in Git, just reinstall.' What's wrong with that, and what's your recovery plan?"
+  hint="列出 Argo CD 要能部署第一個 App 所需要的全部東西，哪些不會放進 Git？"
+  right="TSDB-01｜GitOps 部分完成。下一個主題：你怎麼知道這一切正在發生？進入可觀測性。"
+  partial="重看下表，把漏掉的「不在 Git 的狀態」補上，特別是叢集憑證與啟動順序，再試著講一次完整流程。"
+  wrong="假設你現在重裝好一個空的 Argo CD。它怎麼連到其他 59 個叢集？怎麼讀私有 repo？"
+  unknown="FLEET-01｜先回想 hub 持有哪些東西。"
+>
+
+#### 面試回答
+
+不在 Git 的東西至少有：叢集憑證、repo 憑證、SSO secret，以及沒有宣告式管理的 Application 與 AppProject。計畫是：平時把所有設定宣告式放進 Git，憑證放外部 secret manager；復原時建新叢集、裝同版本 Argo CD、還原憑證、先套用 AppProject，再套用 root App。關鍵是一開始**關閉 auto-sync 與 prune**，確認 diff 為空才逐步開啟，避免新實例誤刪正在運作的資源。
+
+#### 深入解析
+
+風險最高的不是恢復太慢，而是**恢復時造成第二次事故**：
+
+- 使用錯誤或較舊的 Git revision，會把 production 退回舊版。
+- resource tracking 設定不同，可能認不出既有資源。
+- 所有 App 同時首次同步，造成冷啟動（SCALE-07）。
+- 舊實例其實沒死，兩個 Argo CD 同時控制同一批叢集。
+
+`argocd admin export` 可備份 Argo CD 的資料，但輸出內含敏感憑證，必須加密存放；另外在錯誤的 namespace 執行**不會報錯**，可能一直備份到空檔案，所以備份要驗證內容。
+
+循環依賴要特別檢查：Git 伺服器、secret manager 或映像 registry 是不是也由這個 Argo CD 部署、跑在同一個叢集？
+
+#### 實務範例
+
+演練指標：從空叢集到第一個 production App 顯示 Synced 且無 diff 的時間。每季做一次，並記錄每個需要找人要密碼的步驟，那些就是要自動化的項目。
+
+#### 取捨與限制
+
+服務本身未中斷，所以 RTO 可以是數小時；但這段期間若需要緊急部署，就要有 `kubectl apply -k` 這類 break-glass 流程與預先核准的權限。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                        | 為什麼錯                 | 面試官會追問              |
+| --------------------------- | ------------------------ | ------------------------- |
+| 移除 finalizer 是標準解法   | 會留下孤兒資源           | 怎麼找出卡住的那一個？    |
+| UI rollback 等於 git revert | 前者沒有改變事實來源     | auto-sync 開著會怎樣？    |
+| revert 可以回到任何過去狀態 | 資料與外部系統不會回去   | 那 migration 要怎麼設計？ |
+| 都在 Git 就不需要備份       | 憑證、叢集註冊常不在 Git | 你上次演練是什麼時候？    |
+
+## 故障情境
+
+**情境（模擬）**：升級 Argo CD 後，沒有任何 commit，但 400 個 App 中有 120 個變成 OutOfSync，且 auto-sync 開始部署。
+
+```text
+升級：v3.4 → v3.5
+受影響的 App：多數使用同一系列的 Helm chart
+diff：部分欄位消失，例如 minAvailable 之外的設定區塊
+未受影響：純 YAML 與 Kustomize 的 App
+```
+
+**推理**：受影響的共同點是 Helm，時間點是升級，而 v3.5 把內建 Helm 換成 4.2 且改變 `null` 值處理。這與 ARGO-03「desired 是函數輸出」一致。
+
+**不能直接下結論**：要取一個 App，用兩版 Helm 以相同輸入 render 比較，才能證明；也要確認 diff 是**無害的格式差異**還是真的設定消失。**止血**：先停用受影響 App 的 auto-sync。**預防**：升級前在 CI 對所有 chart 做新舊版本 render 比較，並先升級 non-production 的實例。
+
+## 熟練度評估
+
+| Level | 你能做到                                                       |
+| ----- | -------------------------------------------------------------- |
+| 2     | 解釋 finalizer 與三種 apply 方式的差別                         |
+| 3     | 從「waiting for healthy」一路追到 Pod events（AOPS-03）        |
+| 4     | 在 auto-sync 與 ApplicationSet 的情況下安全回滾（AOPS-04）     |
+| 5     | 有資料變更時選擇止血策略（AOPS-05），並設計復原演練（AOPS-06） |
+
+**Hands-on 驗證**：在 kind 叢集匯出 Argo CD 設定、刪掉整個 `argocd` namespace，再依自己的 runbook 重建。通過條件是既有的工作負載**沒有任何 Pod 重啟**，且所有 App 最後無 diff。
+
+## 複習題
+
+<R
+  id="AOPS-51"
+  from="AOPS-01"
+  q="你用 Terraform 刪除 VPC，但卡在 `DependencyViolation`。有人建議直接 `terraform state rm`。跟移除 finalizer 有什麼相同？"
+>
+
+兩者都是「讓管理工具忘記資源」，資源本身仍然存在，之後沒有人負責清理。應先找出占用的依賴，常見的是 Kubernetes 的 LoadBalancer Service 或 CNI 建立、不在 Terraform state 裡的 ENI 與負載平衡器。先由建立者清理，再刪 VPC。
+
+</R>
+
+<R
+  id="AOPS-52"
+  from="AOPS-05"
+  q="新版服務把 Kafka 訊息改成新格式並已寫入 50 萬筆。發現 bug 要退回舊版，舊版讀不懂新格式。怎麼辦？"
+>
+
+同樣是「程式可回滾、資料不能」。眼前可讓舊版跳過並把訊息移到另一個 topic 稍後重放，或部署「舊邏輯加新格式讀取」的修正版。預防是先發布能同時讀兩種格式的 consumer，確認穩定後才切換 producer，並用 schema registry 檢查相容性。
+
+</R>
+
+<R
+  id="AOPS-53"
+  from="AOPS-06"
+  q="監控系統、Git 伺服器和 secret manager 都跑在同一個 production 叢集。請指出災難時最麻煩的循環。"
+>
+
+重建叢集需要 Git 的設定和 secret manager 的憑證，但它們就在要重建的叢集裡，監控也同時失明。至少要把 Git 與 secret manager 移到獨立的故障域，或保留離線加密副本，並由外部探測監控（見 OBS-04）。
+
+</R>
+
+## 參考資料
+
+- [App Deletion](https://argo-cd.readthedocs.io/en/stable/user-guide/app_deletion/)、[Sync Options](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/)
+- [Automated Sync](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/)、[Disaster Recovery](https://argo-cd.readthedocs.io/en/stable/operator-manual/disaster_recovery/)
+- [Kubernetes Finalizers](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/)、[Server-Side Apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/)

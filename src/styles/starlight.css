@@ -1,0 +1,53 @@
+/* ==========================================================================
+   site-design-guide · starlight.css · v1.0.0
+   For Astro Starlight sites: maps Starlight's variables onto tokens.css so a
+   Starlight site looks like the other sites. Load AFTER tokens.css:
+     customCss: ['./src/styles/tokens.css', './src/styles/starlight.css', ...]
+   Starlight sets dark by default and light via [data-theme='light'].
+   ========================================================================== */
+
+:root,
+:root[data-theme='light'] {
+  --sl-font: var(--font);
+  --sl-font-mono: var(--mono);
+  --sl-content-width: var(--content-w);
+  --sl-nav-height: var(--header-h);
+}
+
+/* Dark (Starlight default) */
+:root {
+  --sl-color-accent-low: #394457;
+  --sl-color-accent: #8ab4f8;
+  --sl-color-accent-high: #d2e3fc;
+  --sl-color-white: #e8eaed;
+  --sl-color-gray-1: #e8eaed;
+  --sl-color-gray-2: #bdc1c6;
+  --sl-color-gray-3: #9aa0a6;
+  --sl-color-gray-4: #80868b;
+  --sl-color-gray-5: #5f6368;
+  --sl-color-gray-6: #35363a;
+  --sl-color-black: #202124;
+  --sl-color-bg-nav: #292a2d;
+  --sl-color-bg-sidebar: #202124;
+}
+
+/* Light */
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e8f0fe;
+  --sl-color-accent: #1a73e8;
+  --sl-color-accent-high: #174ea6;
+  --sl-color-white: #202124;
+  --sl-color-gray-1: #3c4043;
+  --sl-color-gray-2: #5f6368;
+  --sl-color-gray-3: #80868b;
+  --sl-color-gray-4: #9aa0a6;
+  --sl-color-gray-5: #dadce0;
+  --sl-color-gray-6: #f1f3f4;
+  --sl-color-gray-7: #f8f9fa;
+  --sl-color-black: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f8f9fa;
+}
+
+/* tokens.css follows prefers-color-scheme / [data-theme]; Starlight writes
+   data-theme='dark'|'light' on <html>, so both stay in sync automatically. */

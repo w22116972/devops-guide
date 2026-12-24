@@ -1,0 +1,367 @@
+---
+title: 05 · Prometheus 內部機制
+description: 一個 sample 從抓取到查詢的路徑，head block、WAL、索引、staleness 與 PromQL 的計算方式。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+要理解 Prometheus 為什麼在大叢集會 OOM，得先知道記憶體裡裝了什麼。這章追蹤一個 sample 的生命週期，並釐清幾個影響告警正確性的查詢行為。版本以 Prometheus v3.17 為準。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: sample 的寫入與查詢路徑
+  accDescr: Scrape 取得的 sample 同時寫入 WAL 與記憶體中的 head block，約每兩小時 compact 成持久化 block，block 再合併成更大的 block。查詢會同時讀 head 與 block。
+  t["targets"]:::ext -->|"scrape"| rl["relabel<br/>limits"]:::cp
+  rl --> wal[("WAL<br/>磁碟")]:::store
+  rl --> head["Head block<br/>記憶體：series、索引、chunks"]:::cp
+  head -->|"約每 2 小時"| b[("2h block")]:::store
+  b --> big[("合併後的 block")]:::store
+  wal -. "重啟時 replay" .-> head
+  q["PromQL"]:::node --> head
+  q --> big
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+```
+
+## 先備知識
+
+- series 的定義：metric 名稱加上一組唯一的 label。
+- counter、gauge、histogram 的差別。
+- Write-ahead log 與倒排索引的基本概念。
+
+## 問題樹
+
+<Tree chapter="05-prometheus-internals" />
+
+## 問答
+
+<Q
+  id="TSDB-01"
+  level="3"
+  bloom="Understand"
+  goal="能否說出 head 與 WAL 各解決什麼問題，並由此推出重啟的代價"
+  q="Prometheus 抓到一個 sample 之後，到它能被查詢、最後落到磁碟 block，中間經過哪些地方？為什麼需要 WAL？"
+  en="After Prometheus scrapes a sample, what path does it take until it lands in an on-disk block? Why is a WAL needed?"
+  hint="最近兩小時的資料主要在哪裡？那個地方斷電會怎樣？"
+  right="TSDB-02｜你知道 head 在記憶體。那決定它大小的，是 sample 數還是 series 數？"
+  partial="TSDB-02｜路徑對了。補上「WAL 只用來復原，不用來查詢」。接著看記憶體。"
+  wrong="如果每個 sample 都直接寫進 block，每次寫入都要更新索引並壓縮。這對每秒數十萬 samples 可行嗎？"
+  unknown="想像你在記帳：先寫在便條紙上，晚上再整理進帳本。便條紙、整理、帳本各對應什麼？"
+>
+
+#### 面試回答
+
+sample 經過 relabel 和 limit 檢查後，寫進 WAL，同時追加到記憶體的 head block，此時已經可以查詢。head 累積到約三小時的範圍時，會把較舊的兩小時切成一個不可變的磁碟 block，並截斷 WAL。WAL 的作用是當機復原：head 在記憶體，沒有 WAL，重啟就會失去最近幾小時的資料。代價是重啟時要重播 WAL，才能恢復服務。
+
+#### 深入解析
+
+- **為什麼用 2 小時 block**：時間序列的寫入幾乎都是追加，批次壓縮才能達到平均每個 sample 1–2 bytes。
+- **為什麼 head 會到 3 小時**：原始碼中，head 的範圍超過 chunk range 的 1.5 倍（2h × 1.5）才 compact，保留緩衝避免邊界附近的寫入被拒絕。
+- **Head chunks**：滿的 chunk 會 mmap 到磁碟的 `chunks_head/`，所以記憶體主要不是舊 sample，而是 series 本身的 label、索引與目前的 chunk。
+- **合併**：小 block 逐步合併，最大到 retention 的 10% 或 31 天，取較小者。
+
+#### 實務範例
+
+磁碟估算：`保留秒數 × 每秒 samples × 每個 sample 的 bytes`。例如 15 天、每秒 50 萬、1.5 bytes，約 `1,296,000 × 500,000 × 1.5 ≈ 972 GB`，還要另留 WAL 與合併時的暫存空間。
+
+#### 取捨與限制
+
+本機 TSDB 是單機資料庫，沒有複製。官方文件明確不支援 NFS（含 AWS EFS），可能造成無法復原的損毀。
+
+</Q>
+
+<Q
+  id="TSDB-02"
+  parent="TSDB-01"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-01"
+  goal="分辨 series 數、sample 率與 churn 對記憶體的不同影響"
+  q="兩台 Prometheus 每秒都收 10 萬 samples。A 有 150 萬 active series、每 15 秒抓一次；B 有 600 萬 series、每 60 秒抓一次。哪一台記憶體用得多？為什麼？"
+  en="Two servers both ingest 100k samples/s. A has 1.5M series at 15s; B has 6M series at 60s. Which uses more memory, and why?"
+  hint="每條 series 在記憶體裡有固定開銷；每個 sample 壓縮後多大？"
+  right="TSDB-03｜正確。那如果 series 總數不變，但一直換新呢？"
+  partial="TSDB-03｜選 B 是對的，請把理由講到「固定開銷」。接著看會動的 series。"
+  wrong="如果認為一樣，你可能把 sample 率當成主要成本。一個 sample 壓縮後約 1–2 bytes，一條 series 的 label、索引、chunk 結構要多少？"
+  unknown="TSDB-01｜先回到 head block 裡裝了什麼。"
+>
+
+#### 面試回答
+
+B。head 的記憶體主要由 series 數決定，因為每條 series 都有固定開銷：label 字串、倒排索引的項目、chunk 與管理結構，通常是數 KB。相對地，一個 sample 壓縮後只有一兩個 bytes。所以降低記憶體的正確方向是減少 series，而不是拉長抓取間隔。
+
+#### 深入解析
+
+| 調整               | 對記憶體 | 對磁碟               | 對 CPU |
+| ------------------ | -------- | -------------------- | ------ |
+| 抓取間隔 15s → 60s | 小幅下降 | 明顯下降             | 下降   |
+| 丟掉一半 series    | 約減半   | 下降，且壓縮率不受損 | 下降   |
+
+官方文件也指出，減少 series 比拉長間隔更有效，因為同一條 series 內的 samples 壓縮得很好。
+
+拉長間隔還有副作用：`rate(x[1m])` 至少需要兩個 sample，60 秒間隔會讓它常常沒有資料。
+
+#### 實務範例
+
+```promql
+prometheus_tsdb_head_series                              # active series
+rate(prometheus_tsdb_head_samples_appended_total[5m])    # sample 率
+process_resident_memory_bytes / prometheus_tsdb_head_series  # 你自己環境的每條 series 成本
+```
+
+第三個比值要用**自己環境的實測值**做容量規劃，因為 label 長度與查詢負載差異很大。
+
+#### 取捨與限制
+
+這個比值包含查詢用的記憶體，所以在大量查詢時量，會高估每條 series 的成本。
+
+</Q>
+
+<Q
+  id="TSDB-03"
+  parent="TSDB-02"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-02"
+  goal="理解 churn 與 active series 的差別，以及已消失的 series 為何仍佔記憶體"
+  q="叢集一直維持 5,000 個 Pod，但每次大規模部署後，Prometheus 記憶體都多出一倍，兩三個小時後才降回來。為什麼？"
+  en="The cluster stays at 5,000 Pods, yet after each big rollout Prometheus memory doubles and only drops two or three hours later. Why?"
+  hint="新 Pod 的 label 跟舊 Pod 一樣嗎？舊的 series 什麼時候離開記憶體？"
+  right="TSDB-04｜你理解了 churn。如果在記憶體高點 OOM 重啟，會發生什麼？"
+  partial="PROM-01｜你抓到 Pod 名稱會變。接著看大叢集裡哪些 label 最危險。"
+  wrong="Pod 數沒變，不代表 series 沒變。`pod` label 從 `api-7d9f-x1` 變成 `api-8c2a-k9`，還是同一條 series 嗎？"
+  unknown="TSDB-01｜回想 head 何時才會把資料切到磁碟。"
+>
+
+#### 面試回答
+
+每個新 Pod 名稱都是新的 label 值，所以會產生全新的 series；舊 Pod 的 series 雖然不再有新 sample，但仍留在 head，直到下一次 head compaction 與垃圾回收才釋放。因此部署期間，新舊兩套 series 同時佔記憶體。active series 看起來沒有變多，head series 卻多一倍，這就是 churn。
+
+#### 深入解析
+
+要分辨兩個指標：
+
+- `prometheus_tsdb_head_series`：head 裡全部的 series，包含已經停止更新的。
+- `rate(prometheus_tsdb_head_series_created_total[5m])`：新建速率，這才是 churn。
+
+所以容量要以**部署期間的高點**規劃：`穩態 series × (1 + head 視窗內完整汰換的次數)`。如果一天部署 20 次，且集中在同一小時，高點可能是穩態的好幾倍。
+
+放大因素：CronJob、Spot 節點汰換、HPA 頻繁伸縮，以及 label 中含有 image tag、ReplicaSet hash 之類的值。
+
+v3 有實驗性的 `stale_series_compaction_threshold`，在 stale series 比例超過門檻時提早 compact。因為標示為實驗性，正式使用前要自行測試。
+
+#### 常見誤解
+
+「記憶體沒有馬上降下來，所以是記憶體洩漏」：先看 `head_series` 是否也同步在 compaction 後下降。若它下降而記憶體不降，才需要懷疑 Go runtime 尚未歸還或真的洩漏。
+
+</Q>
+
+<Q
+  id="TSDB-04"
+  parent="TSDB-03"
+  level="4"
+  bloom="Analyze/Evaluate"
+  needs="TSDB-01、TSDB-03"
+  goal="串起 OOM、WAL replay 與監控盲區的因果，並選擇安全的止血方法"
+  q="Prometheus OOM 後一直 CrashLoop：每次啟動約 8 分鐘就又被殺掉。這段時間沒有任何告警。你怎麼救？直接刪掉 WAL 可以嗎？"
+  en="Prometheus is in a crash loop: each start runs about 8 minutes before being OOM-killed, with no alerts meanwhile. How do you recover? Is deleting the WAL acceptable?"
+  hint="啟動時它在做什麼？重播完之後，記憶體會回到多少？"
+  right="PROM-01｜止血成功。現在要根治：找出誰製造了這麼多 series。"
+  partial="TSDB-05｜會加記憶體是合理的第一步，但要說明重播為什麼需要它。先換到查詢端，看重啟對數字的影響。"
+  wrong="單純重啟會重複相同過程：WAL 裡還是同樣的 series，重播後記憶體一樣高。要改變哪個條件，才會有不同結果？"
+  unknown="TSDB-01｜先複習 WAL 在重啟時的作用。"
+>
+
+#### 面試回答
+
+重啟時要重播 WAL，會把當機前的 series 全部載回，所以記憶體很快又到同樣的高點，形成迴圈。先止血：暫時提高 memory limit，讓它能完成重播和 compaction；同時用 relabel 丟掉造成爆量的 metric，避免繼續增加。如果節點沒有更大的記憶體，才考慮移走 WAL，代價是失去最近約兩三小時的資料，但能換回現在的監控與告警。先搬走備份，不要直接刪。
+
+#### 深入解析
+
+決策的核心是**比較兩種損失**：歷史資料的缺口，對比「現在沒有告警」。事故中，後者通常更嚴重。
+
+也要檢查是不是另一個原因：如果是 liveness 或 startup probe 逾時，Pod 是被 kubelet 重啟，不是 OOM。看 `lastState.terminated.reason`：`OOMKilled` 或其他，兩者處置完全不同。重播很慢但 startup probe 太短，會呈現一模一樣的 CrashLoop。
+
+Prometheus v3 預設會依容器 limit 自動設定 `GOMEMLIMIT`（90%）。接近上限時，GC 會變得很頻繁，CPU 升高而且變慢，所以 OOM 前常先看到查詢變慢。
+
+#### 實務範例
+
+```bash
+kubectl get pod prometheus-0 -o jsonpath='{.status.containerStatuses[*].lastState.terminated.reason}'
+kubectl logs prometheus-0 --previous | grep -i 'wal'   # 看重播進度
+```
+
+#### 取捨與限制
+
+根本的設計缺陷是「監控掛掉時，沒有人知道」。必須有外部的 dead man's switch（見 OBS-04），而且至少兩個 Prometheus 副本。但兩個副本抓一樣的 targets，會**同時** OOM，所以 HA 不能取代 cardinality 控制。
+
+</Q>
+
+<Q
+  id="TSDB-05"
+  parent="TSDB-04"
+  level="4"
+  bloom="Analyze"
+  needs="counter、range vector"
+  goal="理解 rate 的外插、counter reset 與先 rate 後 sum 的順序"
+  q="有人寫 `rate(sum(http_requests_total)[5m:])`，圖上每次部署都出現巨大尖峰。為什麼？正確寫法是什麼？"
+  en="Someone wrote rate(sum(http_requests_total)[5m:]) and sees huge spikes on every deployment. Why, and what is the correct query?"
+  hint="Pod 重啟時 counter 會歸零。`rate` 如何處理歸零？先加總後，它還看得出是誰歸零嗎？"
+  right="TSDB-06｜順序的理由很清楚。接著看 series 消失時，查詢會看到什麼。"
+  partial="TSDB-06｜你知道正確寫法，請把「為什麼會有尖峰」也講出來。接著看 staleness。"
+  wrong="這不是流量真的暴增。用數字試算：A=1000、B=1000，總和 2000；A 重啟歸零後總和 1000。`rate` 看到 2000→1000 會怎麼解讀？"
+  unknown="先記住：counter 只會增加，下降就代表重啟。`rate` 依此補償。現在把兩個 counter 加起來，再想一次。"
+>
+
+#### 面試回答
+
+`rate` 看到數值下降，就認為 counter 重啟歸零，會把下降後的值當成新增量加回來。先 `sum` 之後，任何一個 Pod 重啟都會讓總和下降一點，`rate` 卻以為整個總和歸零，把剩下的總和全部當成增量，於是出現尖峰。正確是先對每條 series 做 `rate`，再 `sum`：`sum(rate(http_requests_total[5m]))`。
+
+#### 深入解析
+
+數字例子：A = 1000、B = 1000，總和 2000。A 重啟變 0，總和 1000。`rate` 判斷為 reset，增量算成 1000，但實際上可能是 0。
+
+相關規則：
+
+- **範圍至少是抓取間隔的 4 倍**：確保偶爾漏抓一次時，仍有足夠 samples。
+- `rate` 會外插到範圍邊界，所以整數事件可能得到非整數結果，這是設計，不是錯誤。
+- histogram 也相同：`histogram_quantile(0.99, sum by (le) (rate(x_bucket[5m])))`。不能先算每個 Pod 的 p99 再平均，因為**分位數不能平均**。
+
+#### 實務範例
+
+為什麼分位數不能平均？Pod A 處理 1 個請求，耗時 10 秒；Pod B 處理 9,999 個，都是 10 毫秒。平均 p99 約 5 秒，但真正的整體 p99 是 10 毫秒。
+
+#### 取捨與限制
+
+Classic histogram 的精確度取決於 bucket 邊界：SLO 是 300ms，就一定要有 300ms 的邊界。Native histogram 在 v3 已是穩定但需另外啟用的功能（`scrape_native_histograms`），精確度較好且 series 較少，但儀表板與下游系統都要支援。
+
+</Q>
+
+<Q
+  id="TSDB-06"
+  parent="TSDB-05"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-05"
+  goal="理解「沒有資料」與「值為 0」的差別如何造成漏報"
+  q="告警規則是 `error_rate > 0.05`。服務整個當掉後，告警反而**自動解除**了。怎麼會這樣？你怎麼修？"
+  en="An alert on error_rate > 0.05 auto-resolved when the service went down completely. How is that possible, and how do you fix it?"
+  hint="target 消失之後，那條 series 的查詢結果是 0、舊值，還是什麼都沒有？"
+  right="PROM-01｜你掌握了缺值語意，告警設計會一直用到它。接著進入大叢集：series 為什麼暴增？"
+  partial="OBS-01｜你知道要用 absent。再想想它的盲點，並學習更完整的告警設計。"
+  wrong="如果你說「因為錯誤率變 0」，請再想：沒有任何 Pod 回報時，分子和分母是多少？"
+  unknown="在 PromQL 中，比較運算是一個「過濾器」：不符合的 series 會消失。如果一開始就沒有 series 呢？"
+>
+
+#### 面試回答
+
+服務消失後，target 抓取失敗，series 會被標記為 stale，查詢結果是**空集合**，不是 0。告警條件是過濾器，空集合沒有任何東西符合，所以告警解除。修法是另外監控「資料是否存在」：用 `up == 0` 偵測抓取失敗、用 `absent()` 或預期副本數比對偵測整組消失，並從外部做黑箱探測。
+
+#### 深入解析
+
+三種容易混淆的狀態：
+
+| 情況                             | 查詢結果                                | 適合的偵測                            |
+| -------------------------------- | --------------------------------------- | ------------------------------------- |
+| target 存在但抓取失敗            | 該 target 的 metrics 變 stale，`up = 0` | `up == 0`                             |
+| target 從 service discovery 消失 | 連 `up` 都沒有                          | `absent(up{job="api"})`、與期望數比較 |
+| 服務正常但沒有流量               | counter 不變，錯誤率為 `0/0 = NaN`      | 另設流量下限                          |
+
+第二種最隱蔽：Deployment 被縮到 0 或 label 改了，`up` 也一起不見。`absent()` 的限制是它只在**全部**消失時才成立，10 個剩 1 個時不會觸發，所以要用 kube-state-metrics 的期望副本數來比較。
+
+另外，直接沒有 stale marker 的來源（例如 Pushgateway 或自訂 timestamp）會持續回傳舊值，最長 5 分鐘（`--query.lookback-delta`），行為又不同。
+
+#### 實務範例
+
+```promql
+# 可用副本少於期望，且能涵蓋「整組不見」以外的情況
+kube_deployment_status_replicas_available{deployment="api"}
+  < kube_deployment_spec_replicas{deployment="api"}
+```
+
+#### 取捨與限制
+
+每個服務都手寫 `absent()` 難以維護。更好的方式是平台統一提供「服務應存在清單」，並由外部探測對使用者路徑負責。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                             | 為什麼錯                   | 面試官會追問         |
+| -------------------------------- | -------------------------- | -------------------- |
+| 記憶體不足就拉長 scrape interval | 記憶體主要由 series 數決定 | 那拉長間隔能省什麼？ |
+| 兩個副本就不會同時掛             | 相同負載會同時 OOM         | HA 到底防什麼？      |
+| 平均各 Pod 的 p99 就是整體 p99   | 分位數不可平均             | 正確要怎麼聚合？     |
+| 沒有資料等於 0                   | 是空集合，條件不成立       | 你怎麼偵測整組消失？ |
+
+## 故障情境
+
+**情境（模擬）**：Grafana 上某服務的 QPS 圖出現 6 分鐘缺口，之後恢復。使用者沒有抱怨。
+
+```text
+up{job="api"}                              缺口期間 = 0
+scrape_duration_seconds                    缺口前 9.8s（timeout 10s）
+prometheus_target_scrapes_exceeded_sample_limit_total  無變化
+api Pod restarts                           0
+```
+
+**推理**：Pod 沒有重啟，使用者也沒事，所以是**監控的缺口，不是服務的缺口**。抓取時間接近逾時，很可能是 `/metrics` 太大或太慢。
+
+**交叉驗證**：看 `scrape_samples_scraped` 是否一直成長；若是，代表應用程式的 cardinality 在增加。也要排除 Prometheus 本身過載：如果同時段其他 job 的 `up` 也變 0，方向就要改變。**處置**：短期提高 timeout，長期減少該應用的 series。
+
+## 熟練度評估
+
+| Level | 你能做到                                                                 |
+| ----- | ------------------------------------------------------------------------ |
+| 2     | 畫出 WAL、head、block 的關係（TSDB-01）                                  |
+| 3     | 寫出正確的 rate / histogram 查詢並解釋順序（TSDB-05）                    |
+| 4     | 說明 churn 為何讓記憶體上升數小時（TSDB-03），並處理 OOM 迴圈（TSDB-04） |
+| 5     | 把「缺值不等於 0」的觀念用到其他資料管線與告警系統                       |
+
+**Hands-on 驗證**：本機跑 Prometheus，抓取一個自製 exporter，能依參數產生 N 條 series 並定期更換 label。畫出 `head_series` 與記憶體，親手觀察 compaction 前後的變化；再 `kill -9` 並記錄 WAL 重播時間與 series 數的關係。
+
+## 複習題
+
+<R
+  id="TSDB-51"
+  from="TSDB-02"
+  q="同事說：「把 label 值從 UUID 改成 6 個字元的短碼，記憶體就會大幅下降。」對嗎？"
+>
+
+只有小幅幫助。字串變短會省一些，但主要成本是 series 的**數量**：每個短碼仍是一條獨立的 series，索引項目、chunk 結構都還在。要大幅下降，得移除這個 label，把個別 ID 放到 logs 或 traces。
+
+</R>
+
+<R
+  id="TSDB-52"
+  from="TSDB-06"
+  q="每晚備份 Job 成功後會推送 `backup_last_success_timestamp`。Job 被人誤刪了，要怎麼寫告警才會發現？"
+>
+
+不能只告警「失敗」，因為沒有執行就沒有失敗。應告警「太久沒有成功」：`time() - backup_last_success_timestamp > 26 * 3600`。但若指標本身也消失，比較結果是空集合，所以還要加 `or absent(backup_last_success_timestamp)`。
+
+</R>
+
+<R
+  id="TSDB-53"
+  from="TSDB-04"
+  q="PostgreSQL 當機後重啟，花了 20 分鐘 replay WAL 才能服務。跟 Prometheus 有什麼相同與不同？"
+>
+
+相同：WAL 用重啟時間換取寫入時的持久性，累積越多重播越久。不同：PostgreSQL 可用更頻繁的 checkpoint 縮短重播，代價是平時更多 I/O；而且它的資料是業務事實，絕不能像監控資料那樣為了快點恢復就丟掉 WAL。
+
+</R>
+
+## 參考資料
+
+- [Storage](https://prometheus.io/docs/prometheus/latest/storage/)、[TSDB format](https://github.com/prometheus/prometheus/tree/main/tsdb/docs/format)、[head.go（compactable）](https://github.com/prometheus/prometheus/blob/v3.17.0/tsdb/head.go)
+- [Querying basics：staleness](https://prometheus.io/docs/prometheus/latest/querying/basics/#staleness)、[rate()](https://prometheus.io/docs/prometheus/latest/querying/functions/#rate)
+- [Histograms and summaries](https://prometheus.io/docs/practices/histograms/)

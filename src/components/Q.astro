@@ -1,0 +1,128 @@
+---
+/**
+ * One node of a question tree. Metadata is documented in AGENTS.md → "Question format".
+ * The reader answers first, opens the reference answer, then picks how they did;
+ * each choice leads to a different follow-up.
+ */
+import { find, hrefOf, inline } from '../lib/questions';
+import { branch } from '../lib/parse.mjs';
+
+interface Props {
+  id: string;
+  parent?: string;
+  level: string;
+  bloom: string;
+  needs?: string;
+  goal: string;
+  q: string;
+  en: string;
+  hint?: string;
+  right: string;
+  partial: string;
+  wrong: string;
+  unknown: string;
+}
+const p = Astro.props;
+const options = (
+  [
+    ['right', '答對'],
+    ['partial', '部分答對'],
+    ['wrong', '答錯'],
+    ['unknown', '不知道'],
+  ] as const
+).map(([key, label]) => ({ key, label, ...branch(p[key]) }));
+---
+
+<section class:list={['q', { 'q-child': p.parent }]} id={p.id} data-qid={p.id}>
+  <div class="q-head not-content">
+    <a class="q-id" href={`#${p.id}`}>
+      {p.id}
+    </a>
+    <span class="q-tag">難度 L{p.level}</span>
+    <span class="q-tag">{p.bloom}</span>
+    <span class="q-state" data-state></span>
+  </div>
+  <h3 class="q-q" set:html={inline(p.q)} />
+  <p class="q-en" lang="en">
+    {p.en}
+  </p>
+  <dl class="q-meta not-content">
+    {p.parent && (
+      <div>
+        <dt>上一題</dt>
+        <dd set:html={inline(p.parent)} />
+      </div>
+    )}
+    {p.needs && (
+      <div>
+        <dt>先備知識</dt>
+        <dd set:html={inline(p.needs)} />
+      </div>
+    )}
+    <div>
+      <dt>這題在看</dt>
+      <dd set:html={inline(p.goal)} />
+    </div>
+  </dl>
+  {p.hint && (
+    <details class="q-hint not-content">
+      <summary>卡住了，給我提示</summary>
+      <p set:html={inline(p.hint)} />
+    </details>
+  )}
+  <details class="q-answer">
+    <summary>先說出你的答案，再看參考答案</summary>
+    <div class="q-body">
+      <slot />
+    </div>
+    <div class="q-rate not-content">
+      <p>和參考答案比，你剛才答得如何？面試官會接著問：</p>
+      <div class="q-buttons" role="group" aria-label={`${p.id} 自評`}>
+        {options.map((o) => (
+          <button type="button" data-rate={o.key} aria-pressed="false" aria-controls={`${p.id}-${o.key}`}>
+            {o.label}
+          </button>
+        ))}
+      </div>
+      {options.map((o) => (
+        <div class="q-next" id={`${p.id}-${o.key}`} data-branch={o.key} hidden>
+          <p set:html={inline(o.text)} />
+          {o.next && (
+            <a class="q-go" href={hrefOf(o.next)}>
+              <b>{o.next}</b> <span set:html={inline(find(o.next).q).replace(/<\/?a[^>]*>/g, '')} />
+            </a>
+          )}
+        </div>
+      ))}
+    </div>
+  </details>
+</section>
+
+<script>
+  import { load, rate, onChange, type Rating } from '../scripts/progress';
+
+  const label: Record<Rating, string> = { right: '✓ 答對', partial: '△ 部分', wrong: '✗ 答錯', unknown: '? 不知道' };
+
+  function render() {
+    const state = load();
+    document.querySelectorAll<HTMLElement>('[data-qid]').forEach((el) => {
+      const out = el.querySelector('[data-state]');
+      const entry = state[el.dataset.qid!];
+      if (out) out.textContent = entry ? label[entry.rating] : '';
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-rate]');
+    const card = btn?.closest<HTMLElement>('[data-qid]');
+    if (!btn || !card) return;
+    card.querySelectorAll('button[data-rate]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    card.querySelectorAll<HTMLElement>('[data-branch]').forEach((b) => {
+      b.hidden = b.dataset.branch !== btn.dataset.rate;
+    });
+    rate(card.dataset.qid!, btn.dataset.rate as Rating);
+  });
+
+  render();
+  onChange(render);
+</script>

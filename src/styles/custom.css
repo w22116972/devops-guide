@@ -1,0 +1,170 @@
+/* devops-guide components. Base tokens: tokens.css + starlight.css (site-design-guide v1.0.0). */
+.sl-markdown-content .q {
+  margin: 1.5rem 0;
+  padding: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--outline);
+  border-left: 4px solid var(--primary);
+  border-radius: var(--radius-m);
+  scroll-margin-top: calc(var(--sl-nav-height) + 3.5rem);
+}
+.sl-markdown-content .q-child {
+  border-left-color: var(--c-teal);
+}
+.sl-markdown-content .q-review {
+  border-left-color: var(--c-purple);
+}
+.q-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  font-size: var(--fs-xs);
+}
+.q-id {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--link);
+  text-decoration: none;
+}
+.q-tag {
+  padding: 0.1rem 0.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.q-state {
+  margin-left: auto;
+  color: var(--text-2);
+}
+.sl-markdown-content h3.q-q {
+  margin: 0.6rem 0 0.25rem;
+  font-size: var(--fs-lg);
+  line-height: 1.5;
+}
+.sl-markdown-content p.q-en {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.q-meta {
+  margin: 0.75rem 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.q-meta div {
+  display: flex;
+  gap: 0.5rem;
+}
+.q-meta dt {
+  flex: 0 0 4.5rem;
+  font-weight: 600;
+}
+.q-meta dd {
+  margin: 0;
+}
+.q summary {
+  cursor: pointer;
+  min-height: 2.75rem;
+  padding: 0.6rem 0;
+  font-weight: 600;
+}
+.q-hint p {
+  margin: 0 0 0.5rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-s);
+  background: var(--warning-soft);
+}
+.q-body h4 {
+  margin-top: 1.25rem;
+  font-size: var(--fs-md);
+}
+.q-body > .sl-heading-wrapper:first-child + p,
+.q-body > h4:first-child + p {
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-s);
+  background: var(--primary-soft);
+}
+.q-rate {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--outline);
+}
+.q-rate p {
+  margin: 0 0 0.5rem;
+}
+.q-buttons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
+  gap: 0.5rem;
+}
+.q-buttons button,
+.practice button {
+  min-height: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.q-buttons button[aria-pressed='true'] {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-ink);
+}
+.q-next {
+  margin-top: 0.75rem;
+}
+.q-go {
+  display: block;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-s);
+  color: var(--text);
+  text-decoration: none;
+}
+.q-tree,
+.practice ul {
+  padding-left: 0;
+  list-style: none;
+}
+.q-tree ul {
+  margin-left: 0.4rem;
+  padding-left: 0.8rem;
+  border-left: 2px solid var(--outline);
+  list-style: none;
+}
+.q-tree a,
+.practice li a {
+  display: inline-block;
+  padding: 0.35rem 0;
+  color: var(--text);
+  text-decoration: none;
+}
+.q-tree b,
+.practice b {
+  font-family: var(--mono);
+  color: var(--link);
+}
+.q-tree small,
+.practice small {
+  color: var(--text-2);
+}
+.practice section {
+  margin-bottom: 2rem;
+}
+.practice section > * {
+  margin-bottom: 0.75rem;
+}
+.practice li {
+  border-bottom: 1px solid var(--outline);
+  padding: 0.25rem 0;
+}
+
+/* `.not-content` areas miss Starlight's link colour. */
+.q .not-content a {
+  color: var(--link);
+}

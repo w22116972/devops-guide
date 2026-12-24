@@ -1,0 +1,382 @@
+---
+title: 03 · 多叢集、多租戶與爆炸半徑
+description: Hub-and-spoke、每叢集一套與 pull 模式的取捨，ApplicationSet 的危險操作，以及租戶隔離。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+前一章問「撐不撐得住」，這章問「**出錯時會波及多少**」。中央 Argo CD 有兩種集中的風險：一是權限集中（握有所有叢集的管理權），二是變更集中（一個錯誤的 template 可以同時改掉所有叢集）。這章練習把爆炸半徑當成設計目標。
+
+## 知識地圖
+
+```mermaid
+flowchart LR
+  accTitle: 三種多叢集拓撲
+  accDescr: Hub-and-spoke 由中央 Argo CD 連線到每個叢集並持有憑證；每叢集一套則各自從 Git 拉取；pull 模式由各叢集的 agent 主動連回中央，中央不持有叢集憑證。
+  subgraph H["Hub-and-spoke"]
+    hub["中央 Argo CD<br/>持有全部憑證"]:::fail --> c1["叢集 A"]:::node
+    hub --> c2["叢集 B"]:::node
+  end
+  subgraph L["每叢集一套"]
+    g[("Git")]:::ext --> l1["Argo CD + 叢集 C"]:::node
+    g --> l2["Argo CD + 叢集 D"]:::node
+  end
+  subgraph P["Pull / agent"]
+    a1["agent + 叢集 E<br/>主動連出"]:::node -.-> cp["中央 UI / 設定"]:::cp
+    a2["agent + 叢集 F<br/>主動連出"]:::node -.-> cp
+  end
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- SCALE-04：sharding 以叢集為單位。
+- Kubernetes RBAC、ServiceAccount、finalizer 與 ownerReference。
+
+## 問題樹
+
+<Tree chapter="03-argocd-fleet" />
+
+## 問答
+
+<Q
+  id="FLEET-01"
+  level="4"
+  bloom="Evaluate"
+  needs="SCALE-04"
+  goal="能否先問限制條件再選拓撲，並說清楚每種拓撲的故障模式"
+  q="公司有 60 個叢集，其中 40 個在工廠，網路不穩而且不允許從外部連入。Argo CD 要怎麼部署？"
+  en="You have 60 clusters; 40 are in factories with unreliable networks and no inbound access. How do you deploy Argo CD?"
+  hint="controller 需要跟目標叢集的 API server 維持什麼樣的連線？連線方向是誰連誰？"
+  right="FLEET-02｜你選了讓部分叢集由中央管理。那中央 Argo CD 被入侵的後果是什麼？"
+  partial="FLEET-02｜選擇合理，但要說明中央掛掉時各叢集的行為。接著看安全面。"
+  wrong="如果你選中央 hub 直連全部叢集，請回答：工廠防火牆不允許連入時，watch 要怎麼建立？"
+  unknown="ARGO-01｜先確認 controller 如何取得 live state，就能推出網路需求。"
+>
+
+#### 面試回答
+
+我會分成兩群。20 個雲端叢集可以用中央 Argo CD，按環境或區域拆成幾個實例，方便統一管理。40 個工廠叢集不能從外部連入，hub 直連行不通，所以讓每個叢集自己跑 Argo CD 從 Git 拉取，或用 pull 模式的 agent 主動連出。這樣斷網時，本地仍會照最後取得的設定修正 drift。集中可視性則透過彙整 metrics 或 agent 的中央 UI 取得。
+
+#### 深入解析
+
+|          | Hub-and-spoke         | 每叢集一套 | Pull / agent         |
+| -------- | --------------------- | ---------- | -------------------- |
+| 連線方向 | 中央 → 叢集           | 叢集 → Git | 叢集 → 中央          |
+| 憑證風險 | 全部集中在 hub        | 分散       | 中央不必持有叢集憑證 |
+| Hub 掛掉 | 停止部署與 drift 修正 | 無 hub     | 依 agent 模式而定    |
+| 記憶體   | 所有叢集快取都在 hub  | 各自負擔   | 各自負擔             |
+| 升級成本 | 1 次                  | N 次       | N 個 agent + 中央    |
+
+共同點：**Argo CD 掛掉，已部署的服務繼續運作**。失去的是部署能力與 drift 修正。能不能接受，取決於事故時你是否需要靠它回滾，所以要有不依賴 Argo CD 的緊急流程（AOPS-06）。
+
+#### 實務範例
+
+中央實例怎麼拆？依「一起壞可以接受」的範圍拆：production 與 non-production 分開是最低要求，其次依區域。不要依團隊拆，否則團隊重組時就要搬家。
+
+#### 取捨與限制
+
+argocd-agent 是 argoproj-labs 專案，也有廠商支援版本；導入前要確認成熟度、支援範圍與你使用的 Argo CD 版本是否相容。「每叢集一套」雖然笨，但故障模式最簡單，叢集建立流程若已自動化，成本沒有想像中高。
+
+</Q>
+
+<Q
+  id="FLEET-02"
+  parent="FLEET-01"
+  level="4"
+  bloom="Analyze"
+  needs="FLEET-01、Kubernetes RBAC"
+  goal="能否從威脅模型推出防護層次，而不只列出功能"
+  q="攻擊者取得了「可以在 Argo CD 建立 Application」的權限，但沒有任何叢集的 kubeconfig。他能做到什麼程度？"
+  en="An attacker can create Applications in Argo CD but has no kubeconfig. How far can they get?"
+  hint="是誰的身分在執行 apply？那個身分有多少權限？"
+  right="FLEET-03｜你把 AppProject 說清楚了。那如果是 ApplicationSet 呢？"
+  partial="FLEET-03｜你知道 controller 權限很大。還要說出 AppProject 的哪些欄位能擋住。接著看更強的工具。"
+  wrong="「沒有 kubeconfig 就安全」是錯的。執行 apply 的是 Argo CD 的 ServiceAccount，不是使用者。以這點重新推理。"
+  unknown="ARGO-01｜先想：sync 時，對目標 API server 發出請求的是誰？"
+>
+
+#### 面試回答
+
+如果 Application 能用 `default` project，幾乎等於取得所有叢集的管理權。因為 apply 用的是 Argo CD 的 ServiceAccount，通常是 cluster-admin；而 `default` project 預設允許任何 repo、任何叢集、任何資源種類。他只要指向自己的 repo，部署一個高權限 Pod 即可。防護是鎖死 `default` project、每個團隊有自己的 AppProject 白名單，並盡量用 impersonation 讓 sync 改用低權限帳號。
+
+#### 深入解析
+
+這是典型的 **confused deputy**：低權限的使用者借用高權限的代理人做事。所以要在每一層限制：
+
+1. **Argo CD RBAC**：誰能對哪個 project 的 App 做什麼。
+2. **AppProject**：`sourceRepos`、`destinations`、`clusterResourceWhitelist`、`namespaceResourceBlacklist`。這是真正的邊界。
+3. **執行身分**：預設所有 sync 都用控制平面的權限。Sync impersonation 可以依目的地指定不同的 ServiceAccount，v3.5 起為 beta，預設關閉。
+4. **目標叢集**：admission policy 與 Pod Security 作為最後防線（見 POL-01）。
+
+容易漏掉的一點：任何人只要能在 `argocd` namespace 建立 Kubernetes 物件，就應視為 Argo CD 管理員，因為他能直接寫 Application 或 AppProject，繞過 Argo CD 的 RBAC。
+
+#### 實務範例
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: team-payments
+  namespace: argocd
+spec:
+  sourceRepos: ['https://git.example.com/payments/*']
+  destinations:
+    - server: https://prod-1.example.com
+      namespace: 'payments-*'
+  clusterResourceWhitelist: [] # 不允許任何 cluster-scoped 資源
+```
+
+#### 取捨與限制
+
+白名單太嚴，團隊會一直來開票；太鬆等於沒有。實務上把常見需求做成標準範本，例外要有到期日。
+
+</Q>
+
+<Q
+  id="FLEET-03"
+  parent="FLEET-02"
+  level="4"
+  bloom="Analyze"
+  needs="FLEET-02、finalizer"
+  goal="理解 generator 輸出變化如何連鎖成資源刪除，以及各種保護擋住哪一步"
+  q="有人整理 Git 目錄，把 `clusters/` 改名成 `fleet/`。五分鐘後，30 個叢集的監控元件全部消失。把這個連鎖反應講清楚。"
+  en="Someone renames a Git directory, and five minutes later the monitoring stack disappears from 30 clusters. Explain the chain reaction."
+  hint="ApplicationSet 的 generator 讀的是哪個路徑？它找不到東西時，產生的 App 清單會是什麼？"
+  right="FLEET-04｜你把因果鏈講完整了。現在請設計防護。"
+  partial="FLEET-04｜你知道是 generator 輸出變空。補上 finalizer 在其中的角色，然後設計防護。"
+  wrong="改名在 Git 裡看似無害。但對 generator 來說，「改名」和「刪掉 30 個目錄」有什麼差別？"
+  unknown="先記住：ApplicationSet controller 會讓「產生出來的清單」和「存在的 Application」一致。清單變空時，它該怎麼做？再答一次。"
+>
+
+#### 面試回答
+
+ApplicationSet 用 git generator 掃描 `clusters/*`。改名後找不到任何目錄，產生結果從 30 個變成 0 個。預設的 `sync` policy 會讓現況符合產生結果，所以刪除 30 個 Application。這些 Application 帶有 resources finalizer，刪除時會 cascade，把它們管理的資源一起刪掉。每個元件都正確執行了自己的工作，錯的是沒有人把「輸入突然變空」當成異常。
+
+#### 深入解析
+
+```mermaid
+flowchart TB
+  accTitle: 目錄改名造成的連鎖刪除
+  accDescr: 目錄改名使 generator 產生零個項目，ApplicationSet controller 因此刪除所有 Application，Application 的 finalizer 觸發 cascade delete，目標叢集資源被刪除。
+  a["目錄改名"]:::ext --> b["generator 輸出 30 → 0"]:::cp
+  b --> c["applicationsSync: sync<br/>刪除 30 個 Application"]:::cp
+  c --> d["resources-finalizer<br/>cascade delete"]:::cp
+  d --> e["30 個叢集的資源消失"]:::fail
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+其他會讓輸出縮小的輸入：cluster Secret 的 label 被改、SCM 供應商的 API 回傳不完整、template 變數打錯而名稱全變。最後一種特別隱蔽：App 名稱改變等於「刪掉舊的、建立新的」。
+
+#### 常見誤解
+
+「我們沒開 auto-prune，所以安全」：prune 是 Application 層級刪除**單一資源**的設定。這裡被刪的是 Application 本身，走的是 finalizer，跟 prune 無關。
+
+#### 取捨與限制
+
+復原時，重新改回目錄會重建 App 與資源，但 PV 資料是否還在，取決於 reclaim policy。所以有狀態服務不該只靠「Git 能重建」。
+
+</Q>
+
+<Q
+  id="FLEET-04"
+  parent="FLEET-03"
+  level="5"
+  bloom="Create"
+  needs="FLEET-03"
+  goal="設計縱深防禦，並知道每個設定實際擋住哪一種刪除"
+  q="設計防護，讓上一題的事故不會再發生。你會用哪些設定？每一個分別擋住哪一步、擋不住什麼？"
+  en="Design safeguards so that incident can't recur. What does each control stop, and what does it miss?"
+  hint="連鎖反應有四步。你可以在每一步切斷它。"
+  right="FLEET-05｜刪除擋住了。那錯誤的「修改」同時推到 30 個叢集呢？"
+  partial="FLEET-05｜記得說明每個設定的盲點。接著處理修改的爆炸半徑。"
+  wrong="只靠「更仔細 review」不夠：那個改名的 PR 看起來完全正常。要讓 reviewer 看到**結果的差異**，而不只是檔案差異。"
+  unknown="FLEET-03｜把四個步驟寫下來，再對每一步問：有什麼能讓它停住？"
+>
+
+#### 面試回答
+
+我會放四層。CI 用 dry-run 算出 PR 前後 App 清單的差異，刪除數超過門檻就要求額外核准。ApplicationSet 設 `applicationsSync: create-update`，controller 就不會因為產生結果變少而刪 App。再設 `preserveResourcesOnDeletion: true`，即使 App 被刪，叢集資源仍留著。最後 template 開 `missingkey=error`，變數錯誤時直接失敗，而不是產生奇怪的名稱。
+
+#### 深入解析
+
+| 控制                                                       | 擋住                         | 擋不住                                                       |
+| ---------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------ |
+| CI 顯示產生結果的 diff（`argocd appset create --dry-run`） | 人沒注意到的大量刪除         | cluster label、SCM 等 Git 以外的輸入                         |
+| `applicationsSync: create-update`                          | generator 輸出變少造成的刪除 | **刪除 ApplicationSet 本身**：會經由 ownerReference 連帶刪除 |
+| `preserveResourcesOnDeletion: true`                        | 刪 App 時連帶刪除叢集資源    | App 消失後，資源沒人管理                                     |
+| `goTemplateOptions: ["missingkey=error"]`                  | 未定義變數產生錯名           | 拼對了但值錯了                                               |
+| ApplicationSet 的 RBAC 只給管理員                          | 未授權的變更                 | 有權限者的失誤                                               |
+
+注意：若 controller 啟動時指定了 `--policy`，它的優先權高於 ApplicationSet 裡的欄位，除非開啟 policy override。設了卻沒生效時先查這裡。
+
+#### 取捨與限制
+
+`create-update` 的代價是 App 不會自動清掉：叢集退役後要手動刪 Application。這是值得的不對稱設計：**建立自動化，刪除要有人確認**，因為多留一個 App 的成本，遠低於誤刪 30 個。
+
+</Q>
+
+<Q
+  id="FLEET-05"
+  parent="FLEET-04"
+  level="5"
+  bloom="Evaluate/Create"
+  needs="FLEET-04、ARGO-06"
+  goal="分辨「同步順序」與「有品質把關的晉升」，並設計 ring rollout"
+  q="你要把 ingress controller 的新版推到 60 個叢集。用 ApplicationSet 的 RollingSync 就夠了嗎？"
+  en="You need to roll a new ingress controller version out to 60 clusters. Is ApplicationSet RollingSync enough?"
+  hint="RollingSync 用什麼判斷可以進下一組？那個判斷能發現「流量錯誤率上升」嗎？"
+  right="FLEET-06｜發布設計完整。最後看一個多團隊共用時的隱藏衝突。"
+  partial="CD-02｜你指出 health 不夠。去看看「用指標把關」要注意什麼統計問題。"
+  wrong="回想 ARGO-06：Healthy 能證明服務正常嗎？如果不能，RollingSync 會把什麼樣的錯誤放行？"
+  unknown="ARGO-06｜先複習 health 的意義。"
+>
+
+#### 面試回答
+
+不夠。RollingSync 能分組、限制同時更新數，並等每組 Healthy 才繼續；但它只看 App health，不看錯誤率，也不會自動回滾。對 ingress 這種元件，我會用 ring：內部叢集、低流量區域、其餘分批，每一圈之間要有 soak time 和 SLI 檢查。版本號以 PR 逐圈晉升，檢查失敗就停止晉升並 revert。
+
+#### 深入解析
+
+RollingSync 的重要細節：
+
+- 要明確啟用，並會**強制關閉所產生 App 的 autosync**，因此也失去 self-heal 的自動修正。
+- 觸發依據是 OutOfSync，所以 ApplicationSet 以外的變更也會被納入流程。
+- 某個叢集一直不 Healthy，後面的組就永遠停住。這通常是你想要的，但要有告警。
+
+|                                | RollingSync        | Git 晉升（每 ring 一個版本） |
+| ------------------------------ | ------------------ | ---------------------------- |
+| 事實來源                       | 一個版本，逐步套用 | 每個 ring 的版本都寫在 Git   |
+| 回滾                           | 改回版本，再跑一輪 | revert 該 ring 的 PR         |
+| 能否讓 production 停在舊版數週 | 不適合             | 自然支援                     |
+| 把關條件                       | App health         | 任意：SLI、人工、時間        |
+
+#### 實務範例
+
+Soak time 要由**故障顯現所需時間**決定。記憶體洩漏要幾小時，憑證更新問題要幾天，只等五分鐘什麼都看不出來。
+
+#### 取捨與限制
+
+ring 越多越安全，但安全修補也越慢。所以要預先定義 emergency 流程：可以縮短 soak，但不能跳過第一個 ring。
+
+</Q>
+
+<Q
+  id="FLEET-06"
+  parent="FLEET-05"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-05、FLEET-02"
+  goal="理解 app-in-any-namespace 的雙向授權，以及共享資源的歸屬衝突"
+  q="你開放各團隊在自己的 namespace 建立 Application。兩個團隊的 App 都定義了同一個 ClusterRole，會發生什麼事？怎麼從設計上避免？"
+  en="Teams can now create Applications in their own namespaces. Two teams' apps both define the same ClusterRole. What happens, and how do you prevent it by design?"
+  hint="Argo CD 用什麼標記「這個資源屬於哪個 App」？一個資源能同時有兩個主人嗎？"
+  right="AOPS-01｜拓撲與隔離都過關了。接著進入日常維運與故障排查。"
+  partial="AOPS-01｜你看出會互相覆蓋。設計上應該讓租戶根本不能定義 cluster-scoped 資源。接著看維運。"
+  wrong="Kubernetes 的 ClusterRole 沒有 namespace，所以兩個團隊寫的是**同一個物件**。據此再推一次。"
+  unknown="ARGO-05｜先回想兩個寫入者搶同一個欄位時的樣子，現在是搶整個物件。"
+>
+
+#### 面試回答
+
+兩個 App 會輪流把這個 ClusterRole 改成自己的版本，並搶走追蹤 annotation，兩邊都會出現 SharedResourceWarning 或來回 OutOfSync；更糟的是其中一個 App 被刪時，資源可能一起被刪掉。治本是在 AppProject 禁止租戶使用 cluster-scoped 資源，這類資源由平台團隊擁有。sync option `FailOnSharedResource=true` 可以讓衝突直接失敗，而不是默默覆蓋。
+
+#### 深入解析
+
+Applications in any namespace 需要兩邊同時同意：
+
+1. controller 與 server 以 `application.namespaces` 允許該 namespace。
+2. AppProject 的 `spec.sourceNamespaces` 也列出該 namespace。
+
+只做第一步，Application 會被拒絕處理；只做第二步，Argo CD 根本不會看到它。危險的設定是把 `sourceNamespaces` 設成 `*` 又搭配權限寬鬆的 project，任何能在任一 namespace 建立 Application 的人都取得該 project 的權限。
+
+追蹤方式應使用 `annotation`（v3 預設）：App 名稱會變成「namespace/名稱」的組合，用 label 追蹤容易超過 63 字元限制，也容易跟 Helm 常用的 `app.kubernetes.io/instance` 衝突。
+
+#### 取捨與限制
+
+自助式建立 Application 降低了平台團隊的負擔，但責任邊界要先畫好。通則是：**誰擁有 namespace，就只能擁有 namespace 內的資源**。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                           | 為什麼錯                                    | 面試官會追問                                   |
+| ------------------------------ | ------------------------------------------- | ---------------------------------------------- |
+| Argo CD 掛了，服務就會掛       | 它不在請求路徑上                            | 那事故時要怎麼回滾？                           |
+| 關掉 auto-prune 就不會誤刪     | App 被刪走的是 finalizer                    | `create-update` 能擋住刪除 ApplicationSet 嗎？ |
+| Argo CD RBAC 就是租戶隔離      | 真正的邊界是 AppProject 與執行身分          | 誰能在 `argocd` namespace 建物件？             |
+| 每個環境一個 Git branch 最清楚 | branch 會逐漸分歧，merge 會帶入不該帶的東西 | 你怎麼表示環境差異？                           |
+
+## 故障情境
+
+**情境（模擬）**：只有 `prod-eu` 叢集的 App 全部變 `Unknown`，持續 40 分鐘。該叢集的服務正常，團隊可用 kubectl 操作。
+
+```text
+argocd_cluster_connection_status{server="prod-eu"}  0
+controller log: the server has asked for the client to provide credentials
+其他 19 個叢集：正常
+昨天的變更：prod-eu 的 ServiceAccount token 輪替
+```
+
+**推理**：連線狀態與 401 類訊息都指向憑證；時間也吻合。但要排除兩個相似情況：API server 憑證更換造成的 TLS 錯誤（訊息會是 x509，不是要求憑證），以及雲端 IAM 的 token 產生外掛失敗（只影響 exec 類型的憑證）。
+
+**影響評估比修復更先說**：這 40 分鐘 prod-eu 沒有 drift 修正，也不能部署，但服務未中斷，所以可以依序修復，不必冒險。**預防**：對 `argocd_cluster_connection_status` 設告警；用 workload identity 取代長期 token。
+
+## 熟練度評估
+
+| Level | 你能做到                                                              |
+| ----- | --------------------------------------------------------------------- |
+| 2     | 比較三種拓撲的連線方向與憑證位置（FLEET-01）                          |
+| 3     | 寫出限制來源、目的地與資源種類的 AppProject（FLEET-02）               |
+| 4     | 完整說明 generator 變空到資源消失的因果鏈（FLEET-03）                 |
+| 5     | 設計縱深防禦與 ring rollout，並說出每一層的盲點（FLEET-04、FLEET-05） |
+
+**Hands-on 驗證**：在測試叢集建立用 git directory generator 的 ApplicationSet，產生 3 個 App。先改名目錄，觀察刪除；再依序加上 `create-update` 與 `preserveResourcesOnDeletion`，記錄每次的差異。最後刪除 ApplicationSet 本身，確認哪個保護無效。
+
+## 複習題
+
+<R
+  id="FLEET-51"
+  from="FLEET-03"
+  q="你的同步程式每小時從 HR 系統抓員工清單，並停用不在清單上的帳號。某天 HR API 回傳空陣列且狀態碼是 200。這與 ApplicationSet 事故有何相同？怎麼防？"
+>
+
+都是「以外部清單為準的 reconcile」把**輸入異常**當成**合法的期望狀態**。防護也相同：設定單次刪除比例上限（例如超過 5% 就停止並告警）、將停用與刪除分開、先 dry-run，並驗證輸入的合理性，而不只看狀態碼。
+
+</R>
+
+<R
+  id="FLEET-52"
+  from="FLEET-02"
+  q="CI runner 使用一個能部署到所有環境的雲端 IAM role。任何能改 pipeline 檔案的開發者，實際上擁有什麼權限？"
+>
+
+擁有該 role 的全部權限，也是 confused deputy。能改 pipeline 就能讓 runner 以它的身分執行任意指令。做法是依環境拆 role，並用 OIDC claim 限制 repo、branch 與 environment（見 SEC-04），production 部署再加上審核。
+
+</R>
+
+<R
+  id="FLEET-53"
+  from="FLEET-05"
+  q="要把節點 AMI 更新推到所有叢集。你會沿用 ingress 的 ring 設計嗎？哪裡需要改？"
+>
+
+ring 的骨架可沿用，但要改三點：soak time 更長，因為 kernel 或驅動問題常在特定負載下才出現；停止條件加入節點 NotReady、Pod 驅逐失敗與效能退化；回滾不是 revert 就好，已替換的節點要重新換回舊 AMI，所以要保留舊 AMI 並控制替換速度與 PDB。
+
+</R>
+
+## 參考資料
+
+- [Projects](https://argo-cd.readthedocs.io/en/stable/user-guide/projects/)、[Applications in any namespace](https://argo-cd.readthedocs.io/en/stable/operator-manual/app-any-namespace/)
+- [Controlling Resource Modification](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Controlling-Resource-Modification/)、[ApplicationSet Security](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Security/)
+- [Progressive Syncs](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Progressive-Syncs/)、[Sync impersonation](https://argo-cd.readthedocs.io/en/stable/operator-manual/app-sync-using-impersonation/)
+- [argocd-agent](https://argocd-agent.readthedocs.io/)、[Red Hat：Scaling GitOps with a pull architecture](https://developers.redhat.com/articles/2026/09/24/scaling-gitops-pull-architecture-global-fleets)

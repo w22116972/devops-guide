@@ -1,0 +1,378 @@
+---
+title: 10 · 漸進式交付與資料庫 migration
+description: Canary 的統計陷阱、自動分析的失效方式、容量與連線的副作用、expand and contract、feature flag。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+漸進式交付的目的不是「不出錯」，而是**讓錯誤影響少數人，並在幾分鐘內自動停止**。這要成立，需要可信的指標、足夠的樣本，以及新舊版本能共存。這章特別著重三者不成立時會發生什麼。以 Argo Rollouts v1.11 舉例。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: Canary 安全成立的三個前提
+  accDescr: Canary 依賴可信的指標、足夠的流量樣本與新舊版本相容，三者都成立時才能自動晉升或中止。任何一個不成立，canary 只會提供虛假的安全感。
+  m["可信的指標"]:::node --> s["足夠的樣本"]:::node
+  s --> c["新舊版本相容<br/>schema、訊息、session"]:::store
+  c -->|"三者都成立"| d{"自動判斷"}:::cp
+  d -->|"通過"| p["增加流量"]:::node
+  d -->|"失敗"| a["中止並切回"]:::fail
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- Kubernetes rolling update 與 readiness。
+- ARGO-06：Healthy 不等於服務正常；TSDB-06：缺值不等於 0。
+
+## 問題樹
+
+<Tree chapter="10-progressive-delivery" />
+
+## 問答
+
+<Q
+  id="CD-01"
+  level="3"
+  bloom="Evaluate"
+  goal="依故障型態與成本選擇策略，而不是把 canary 當成最佳解"
+  q="Rolling update、blue-green、canary，你怎麼選？請舉一個 canary 反而不適合的例子。"
+  en="How do you choose between rolling update, blue-green and canary? Give a case where canary is the wrong choice."
+  hint="Canary 期間，兩個版本會同時處理真實流量。什麼系統無法接受這件事？"
+  right="CD-02｜選擇理由清楚。那 canary 跑起來後，怎麼判斷它是好的？"
+  partial="CD-02｜你比較了成本，也請說出兩版共存的前提。接著看判斷方式。"
+  wrong="「canary 最安全」不一定。想像一個每小時只有 20 個請求的服務，1% 流量是多少？"
+  unknown="分別回答：出錯時有多少使用者受影響？切回舊版要多久？需要多少額外機器？"
+>
+
+#### 面試回答
+
+看三件事：錯誤影響多少人、退回多快、多花多少資源。Rolling update 最省，但退回要再滾一次，且沒有指標把關。Blue-green 切換與退回都很快，但要兩倍容量，而且錯誤一次影響所有人。Canary 把影響限制在小比例並能自動判斷，但需要足夠流量、可靠指標與流量控制。不適合 canary 的例子：流量太低、從佇列取工作的 worker、只能有一個實例的服務。
+
+#### 深入解析
+
+|          | Rolling        | Blue-green       | Canary                    |
+| -------- | -------------- | ---------------- | ------------------------- |
+| 出錯影響 | 逐漸擴大到全部 | 切換瞬間 100%    | 限於當前比例              |
+| 退回     | 分鐘級         | 秒級，舊版仍在時 | 秒級，stable 仍保持規模時 |
+| 額外容量 | `maxSurge`     | 約一倍           | 小；或最多約一倍          |
+| 前提     | readiness 正確 | 資料相容         | 資料相容、樣本、流量路由  |
+
+為什麼 worker 不適合：流量路由控制的是 HTTP 請求，控制不了誰從 Kafka 或 SQS 取走訊息。新版 worker 一啟動就會取得與其並行度相當的工作，而不是你設定的 5%。官方最佳實務也提醒，worker 類應用往往需要修改程式才能運作。
+
+三者共同的前提都是**新舊版本能同時存在**。即使是 rolling update，也有幾分鐘兩版並存。
+
+#### 取捨與限制
+
+沒有 traffic router 時，basic canary 用副本數近似比例：10 個副本最小就是 10%，做不到 1%。
+
+</Q>
+
+<Q
+  id="CD-02"
+  parent="CD-01"
+  level="5"
+  bloom="Analyze/Evaluate"
+  needs="CD-01、OBS-01"
+  goal="理解樣本數、比較基準與 canary 偏差"
+  q="Canary 拿 1% 流量跑 5 分鐘，錯誤率 0%，系統自動晉升到 100%，接著錯誤率變成 0.5%。分析步驟沒有任何錯誤，為什麼沒抓到？"
+  en="A canary took 1% of traffic for 5 minutes with a 0% error rate, was auto-promoted, then errors hit 0.5%. The analysis ran correctly, so why did it miss this?"
+  hint="那 5 分鐘內，canary 實際處理了多少請求？如果真實錯誤率是 0.5%，你預期看到幾個錯誤？"
+  right="CD-03｜統計觀念正確。那指標查詢本身出錯時呢？"
+  partial="CD-03｜你說樣本不足，請算出需要多少。接著看分析設定的陷阱。"
+  wrong="不一定是「運氣不好」。用數字算：總流量每秒 100 個，1% 是多少？五分鐘共幾個？"
+  unknown="先想擲硬幣：擲 3 次都是正面，能證明硬幣不公平嗎？樣本數與信心有什麼關係？"
+>
+
+#### 面試回答
+
+多半是樣本太少。假設總流量每秒 100 個請求，1% 跑 5 分鐘只有 300 個；真實錯誤率 0.5% 時，預期只有 1.5 個錯誤，有大約 22% 的機率一個都看不到。另外可能是問題需要較高負載或較長時間才出現，例如連線池耗盡、記憶體洩漏。改法是用**請求數**而不是時間決定步驟、設最低樣本數，並跟同時間啟動的 baseline 比較，而不是跟固定門檻比。
+
+#### 深入解析
+
+`0.995^300 ≈ 0.22`。粗略的「三法則」：觀察 n 次都沒有錯誤，在 95% 信心下，真實錯誤率上限約 `3/n`。要有信心說錯誤率低於 0.5%，至少需要約 600 個無錯誤的請求；要跟舊版做有意義的比較，通常需要更多。
+
+**為什麼要用 baseline**：直接拿新 canary 對比已運行數天的 stable，會有系統性偏差：快取是冷的、JIT 還沒暖、連線剛建立，所以延遲看起來較差。做法是同時啟動一組相同數量的**舊版** Pod 當對照組。
+
+1% 流量抓不到的問題類型：
+
+- 與總負載有關：資料庫鎖競爭、連線數上限。
+- 與時間有關：記憶體洩漏、token 到期。
+- 與特定使用者有關：剛好沒有落在 canary 的大客戶。
+
+#### 取捨與限制
+
+所以後段步驟（25%、50%）也要有分析與停留時間，不能只在 1% 把關。背景分析從頭到尾持續執行，比每步各檢查一次更可靠。
+
+</Q>
+
+<Q
+  id="CD-03"
+  parent="CD-02"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-06、CD-02"
+  goal="找出自動分析在缺資料時的 fail-open，以及失敗參數的意義"
+  q="新版的 `/metrics` 端點壞了，沒有回報任何指標，但 canary 仍一路晉升到 100%。設定長這樣：`successCondition: len(result) == 0 || result[0] < 0.01`。說明原因，並討論應該怎麼處理沒有資料的情況。"
+  en="The new version's /metrics endpoint is broken and reports nothing, yet the canary is promoted to 100%. The config is `successCondition: len(result) == 0 || result[0] < 0.01`. Explain, and discuss how missing data should be handled."
+  hint="查詢結果是空集合時，這個條件的值是什麼？寫的人當初想解決什麼問題？"
+  right="CD-04｜分析設計可靠了。接著是最難退回的部分：資料庫。"
+  partial="CD-04｜你找到 bug。也請說明另一個極端（一律失敗）的代價。接著看 migration。"
+  wrong="Prometheus 沒有壞，它正確地回傳了空集合。問題在條件如何解讀「空」。"
+  unknown="TSDB-06｜先複習：series 不存在時，PromQL 回傳什麼？"
+>
+
+#### 面試回答
+
+指標沒有上報，查詢結果是空集合，`len(result) == 0` 為真，於是被判定成功。寫的人可能是想避免低流量時誤判，結果變成 fail open：**壞到連指標都沒有的版本，反而保證通過**。正確是把三種情況分開：有資料且良好是成功，有資料且不好是失敗，沒有資料則是無法判斷，應該暫停並通知人。同時另設條件，要求 canary 的請求數達到下限。
+
+#### 深入解析
+
+Argo Rollouts 分析有不同的結果，每種各有上限：
+
+| 結果         | 意義                                | 參數                                    |
+| ------------ | ----------------------------------- | --------------------------------------- |
+| Failed       | 不符合條件                          | `failureLimit`，預設 0：一次都不容忍    |
+| Error        | 查詢本身失敗，例如連不上 Prometheus | `consecutiveErrorLimit`                 |
+| Inconclusive | 成功與失敗條件都不符合              | `inconclusiveLimit`；會暫停等待人工決定 |
+
+做法是同時設定 `successCondition` 與 `failureCondition`，中間留出 inconclusive 的空間：
+
+```yaml
+metrics:
+  - name: canary-request-count
+    interval: 1m
+    count: 5
+    successCondition: len(result) > 0 && result[0] >= 600
+    failureCondition: 'false' # 樣本不足時是「無法判斷」，不是失敗
+    provider: { prometheus: { address: http://prometheus:9090, query: '...' } }
+```
+
+#### 取捨與限制
+
+沒有資料就中止也有代價：Prometheus 維護時，全公司無法部署，包括修復 Prometheus 的部署。所以要有經過核准、留下紀錄的人工晉升方式。
+
+#### 常見誤解
+
+「有自動分析就不需要測試它」：分析本身也是程式。應該定期部署一個**故意會出錯的版本**，確認 canary 真的會中止。
+
+</Q>
+
+<Q
+  id="CD-04"
+  parent="CD-03"
+  level="5"
+  bloom="Create"
+  needs="AOPS-05"
+  goal="設計每一步都可回滾的 schema 變更，並考慮大表的鎖與回填"
+  q="要把 5 億筆的 `users.name` 拆成 `first_name` 與 `last_name`，服務不能停，而且任何時刻都要能退回前一版。請設計步驟。"
+  en="Split users.name into first_name and last_name on a 500M-row table with zero downtime, and with the previous version always safe to roll back to. Design the steps."
+  hint="規則：任何時刻，**相鄰的兩個版本**都必須能同時對著目前的 schema 運作。"
+  right="CD-05｜設計完整。接著看 canary 對其他資源的副作用。"
+  partial="CD-05｜順序對了，請補上回填的節流與刪除欄位前的觀察期。接著看容量。"
+  wrong="把「新增、搬移、刪除」放在同一次發布，會讓退回失效。每次部署只能做一種變更，該怎麼切？"
+  unknown="AOPS-05｜先回顧那次事故：是哪一步讓 v1 無法運作？"
+>
+
+#### 面試回答
+
+用 expand and contract。一，新增兩個可為 null 的欄位，舊程式不受影響。二，部署同時寫新舊欄位、但仍讀舊欄位的版本。三，分小批回填歷史資料，並比對一致性。四，部署改讀新欄位、但仍雙寫的版本，觀察一段時間。五，停止寫舊欄位。六，最後才刪除舊欄位。每一步都是獨立部署，而且都能退回前一步。
+
+#### 深入解析
+
+| 步驟         | 程式讀 | 程式寫  | 可退回？               |
+| ------------ | ------ | ------- | ---------------------- |
+| 1 Expand     | 舊     | 舊      | 是                     |
+| 2 雙寫       | 舊     | 舊 + 新 | 是                     |
+| 3 回填       | 舊     | 舊 + 新 | 是                     |
+| 4 切換讀取   | 新     | 舊 + 新 | 是，因為舊欄位仍最新   |
+| 5 停寫舊欄位 | 新     | 新      | 只能退到 4，且需補資料 |
+| 6 Contract   | 新     | 新      | **否**                 |
+
+第 4 步仍要雙寫，是最常被省略的一點：少了它，退回第 3 步時，讀到的舊欄位就是過期的。
+
+5 億筆的實務細節：
+
+- 不要一個 `UPDATE` 更新全部：長交易會造成鎖、膨脹與複寫延遲。改成依主鍵每批數千筆，並依複寫延遲自動調整速度。
+- PostgreSQL 的 `ALTER TABLE` 即使很快，也需要短暫的強鎖。前面若有長查詢，它會排隊，並**擋住之後所有查詢**。所以要設 `lock_timeout` 並重試。
+- 回填只更新仍為 null 的列，避免蓋掉雙寫的新值。
+
+姓名還有領域問題：不是所有名字都能拆成兩段。這種規則要先跟產品確認，而不是在 migration 裡猜。
+
+#### 取捨與限制
+
+六步可能要數週，期間程式要維護雙寫。對可接受短暫停機的內部系統，一次停機維護更簡單也更便宜。
+
+</Q>
+
+<Q
+  id="CD-05"
+  parent="CD-04"
+  level="4"
+  bloom="Analyze"
+  needs="CD-01"
+  goal="預測發布過程對連線、容量與 HPA 的影響"
+  q="每次 canary 部署到一半，資料庫就出現 `too many connections`，部署完成後又恢復。程式碼沒有改連線池設定。為什麼？"
+  en="Halfway through every canary rollout the database reports 'too many connections', and it clears once the rollout finishes. The pool config hasn't changed. Why?"
+  hint="使用 traffic router 時，canary 增加流量的同時，stable 的副本會減少嗎？"
+  right="CD-06｜你把發布當成一次負載變化。最後談 feature flag。"
+  partial="CD-06｜你想到 Pod 變多，請算出連線總數。接著談 feature flag。"
+  wrong="流量沒有變多，所以不是使用者造成的。連線數由什麼決定：請求數還是 Pod 數？"
+  unknown="連線總數 = Pod 數 × 每個 Pod 的 pool size。發布期間 Pod 數怎麼變？"
+>
+
+#### 面試回答
+
+連線數由 Pod 數乘以 pool size 決定，跟流量無關。用 traffic router 的 canary 時，stable 預設維持完整規模，讓中止時能立刻切回。到了 canary 100% 前後，總 Pod 數接近兩倍，連線也接近兩倍，超過資料庫上限。解法是用連線代理如 PgBouncer、縮小 pool，或開 `dynamicStableScale` 讓 stable 隨比例縮小，代價是中止時不能瞬間切回。
+
+#### 深入解析
+
+例：40 個 Pod、每個 pool 10，平時 400 條連線，上限 600。canary 到 100% 時共 80 個 Pod，需要 800 條，超過上限。
+
+同樣的「兩倍」還會打到：下游的 rate limit、節點容量（觸發擴節點而讓發布變慢）、ResourceQuota、子網的 IP 數，以及 Prometheus 的 series 數（TSDB-03）。
+
+`dynamicStableScale` 的取捨要說清楚：
+
+|           | 預設                    | `dynamicStableScale: true` |
+| --------- | ----------------------- | -------------------------- |
+| 總 Pod 數 | 最多約兩倍              | 約維持不變                 |
+| 中止      | 立即切回，stable 仍滿載 | stable 需先擴回，切回較慢  |
+
+也就是用**恢復速度換容量**。關鍵服務應保留容量，再從連線端解決。
+
+#### 實務範例
+
+啟用 HPA 時還有一層：HPA 看的是全部 Pod 的平均使用率。canary 初期流量少、CPU 低，會拉低平均，可能使 HPA 在部署中縮容。要觀察實際行為，並設定合理的 `minReplicas`。
+
+#### 常見誤解
+
+直接調高 `max_connections`：PostgreSQL 每條連線都是一個 process，調太高會用掉記憶體並增加競爭，讓全部查詢變慢。
+
+</Q>
+
+<Q
+  id="CD-06"
+  parent="CD-05"
+  level="4"
+  bloom="Evaluate"
+  needs="CD-04"
+  goal="分辨 deploy 與 release，並知道 feature flag 帶來的新風險"
+  q="有人說：「有了 feature flag，就不需要 canary 了。」你怎麼回應？Feature flag 會帶來什麼新問題？"
+  en="Someone says feature flags make canary releases unnecessary. How do you respond, and what new problems do flags introduce?"
+  hint="Flag 關著的時候，新的程式碼真的完全沒有執行嗎？依賴套件升級呢？"
+  right="SEC-01｜交付主題完成。接著看交付過程中最敏感的東西：secrets。"
+  partial="SEC-01｜你區分了兩者，也請談 flag 的清理。接著進入 secrets。"
+  wrong="Flag 控制的是**有被 flag 包住的程式碼**。這次部署還改變了哪些東西？"
+  unknown="分別回答：「程式碼到 production」與「使用者看到功能」是同一件事嗎？"
+>
+
+#### 面試回答
+
+兩者防的風險不同。Canary 防的是**這個版本整體**有問題，例如依賴升級、記憶體洩漏、設定錯誤，這些無法用 flag 包住。Flag 防的是**某個功能**有問題，可以依使用者開關，秒級關閉，不必重新部署。所以應該兩者並用。Flag 的代價是組合數暴增、過期 flag 累積成技術債，而且 flag 服務本身變成一次影響全部環境的變更管道。
+
+#### 深入解析
+
+|                         | Canary                 | Feature flag       |
+| ----------------------- | ---------------------- | ------------------ |
+| 控制單位                | 請求比例、整個版本     | 使用者、租戶、功能 |
+| 能防 runtime / 依賴問題 | 能                     | 不能               |
+| 關閉速度                | 秒到分鐘               | 秒                 |
+| 使用者體驗              | 同一人可能在兩版間跳動 | 可固定同一人       |
+
+容易忽略的風險：flag 變更通常**沒有 canary、沒有 review、立即全域生效**，所以要把它當成 production 變更處理：有稽核紀錄、分批比例、顯示在事故時間軸上。事故時第一個問題「最近改了什麼」，必須包含 flag。
+
+Flag 服務掛掉時怎麼辦？SDK 應使用本機快取的最後值，並在程式中定義安全的預設值。預設值要是「已驗證的舊行為」，不是「新功能開啟」。
+
+#### 實務範例
+
+Knight Capital 2012 年的事故是經典案例：重複使用舊 flag，而有一台伺服器沒部署到新程式，啟用了多年前的舊邏輯，約 45 分鐘損失超過 4 億美元。教訓包括：不要重複使用 flag、清除死程式碼、驗證部署的完整性。
+
+#### 取捨與限制
+
+每個 release flag 建立時就要有擁有者與到期日，並在 CI 對過期 flag 發出警告。長期存在的營運開關（kill switch）則是另一類，應定期測試它真的有效。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                      | 為什麼錯                   | 面試官會追問                |
+| ------------------------- | -------------------------- | --------------------------- |
+| Canary 沒看到錯誤就是安全 | 樣本可能不足               | 需要多少請求？              |
+| 沒有資料可以視為成功      | 壞到不回報的版本會通過     | 那維護監控時怎麼部署？      |
+| Blue-green 可以隨時切回   | 新版已寫入舊版看不懂的資料 | schema 怎麼設計？           |
+| 流量不變，下游負載就不變  | 連線數由 Pod 數決定        | 還有哪些東西跟 Pod 數有關？ |
+
+## 故障情境
+
+**情境（模擬）**：Canary 在 25% 時自動中止，團隊說「程式完全沒問題，一定是誤判」。
+
+```text
+canary p99 延遲        820ms   （門檻 500ms）
+stable p99 延遲        310ms
+canary 錯誤率          0.02%   （正常）
+canary Pod 年齡        6 分鐘
+canary CPU throttling  38%
+stable CPU throttling  4%
+```
+
+**推理**：延遲真的變差，分析沒有算錯；問題是**原因**。兩個競爭的假設：一，暖機效應，JIT 和快取造成暫時的 CPU 高峰；二，新版本真的更耗 CPU。
+
+**如何區分**：看延遲是否隨時間下降（暖機會改善，效能退化不會）；同時啟動一組舊版的 baseline，如果它一開始也很慢，就支持暖機假設。**注意**：即使是暖機，也不是「沒問題」，因為擴容與節點替換時，使用者一樣會遇到。
+
+## 熟練度評估
+
+| Level | 你能做到                                                       |
+| ----- | -------------------------------------------------------------- |
+| 2     | 比較三種策略的影響範圍、退回速度與成本                         |
+| 3     | 設定 canary 步驟與分析，並處理缺值（CD-03）                    |
+| 4     | 計算所需樣本（CD-02），預測容量副作用（CD-05）                 |
+| 5     | 設計全程可回滾的 migration（CD-04），並規劃 flag 治理（CD-06） |
+
+**Hands-on 驗證**：在測試叢集用 Argo Rollouts 部署三個版本：正常版、錯誤率 2% 的版本、`/metrics` 壞掉的版本。預期結果分別是晉升、中止、暫停等待。三者都符合才算設定正確。
+
+## 複習題
+
+<R
+  id="CD-51"
+  from="CD-02"
+  q="新的推薦模型 A/B 測試跑了一天，轉換率從 2.0% 變成 2.1%。產品經理說要全面上線。你會問什麼？"
+>
+
+樣本數與信賴區間是多少，差異是否可能只是隨機；是否中途偷看結果就停止，這會提高誤判率；一天是否涵蓋平日與週末的差異；有沒有檢查延遲、退貨率等護欄指標。與 canary 相同：先決定需要的樣本，再看結果。
+
+</R>
+
+<R
+  id="CD-52"
+  from="CD-04"
+  q="要把對外 API 的欄位 `userId` 改名為 `user_id`，有 200 個你無法控制的外部 client。套用 expand and contract 會怎麼做？"
+>
+
+Expand：回應同時包含兩個欄位，請求兩種都接受。接著觀察：量測每個 client 是否還使用舊欄位，並通知。Contract：只有在使用量降到零或過了公告期限後才移除，或用新 API 版本。差別是你無法替 client 部署，所以過渡期更長，且需要逐一 client 的使用量數據。
+
+</R>
+
+<R
+  id="CD-53"
+  from="CD-05"
+  q="Kafka consumer 群組用 rolling update 部署，每次部署期間 lag 都暴增。流量沒變，為什麼？"
+>
+
+每個 Pod 停止與啟動都會觸發 rebalance，傳統的 eager 模式下，所有 consumer 都會暫停並重新分配。Pod 越多，次數越多。可用 cooperative rebalancing、static membership，並調整更新的批次。重點相同：**發布行為本身就是負載事件**。
+
+</R>
+
+## 參考資料
+
+- [Argo Rollouts：Analysis](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/)、[Canary](https://argo-rollouts.readthedocs.io/en/stable/features/canary/)、[Best Practices](https://argo-rollouts.readthedocs.io/en/stable/best-practices/)
+- [Google SRE Workbook：Canarying Releases](https://sre.google/workbook/canarying-releases/)
+- [Parallel Change（expand and contract）](https://martinfowler.com/bliki/ParallelChange.html)、[Feature Toggles](https://martinfowler.com/articles/feature-toggles.html)
+- [SEC：Knight Capital 行政命令](https://www.sec.gov/files/litigation/admin/2013/34-70694.pdf)

@@ -1,0 +1,316 @@
+---
+title: 07 · 長期儲存與全域視圖
+description: Remote write 的背壓與資料遺失、Thanos 與 Mimir 的架構取捨、HA 去重、降採樣的誤解。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+單機 Prometheus 不複製、也看不到其他叢集。加上長期儲存後，你得到全域查詢，也引入一個分散式系統。這章練習判斷：資料在哪一刻才算安全、哪個元件壞了會影響查詢或告警、成本花在哪裡。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: 兩種長期儲存資料路徑
+  accDescr: Thanos sidecar 模式把本機已完成的兩小時 block 上傳物件儲存，Querier 同時查 sidecar 與 store gateway。Remote write 模式則由 Prometheus 從 WAL 持續推送到 Mimir 或 Thanos Receive，再寫入物件儲存。
+  p1["Prometheus"]:::node --> sc["Thanos Sidecar"]:::cp
+  sc -->|"每 2 小時上傳 block"| obj[("物件儲存")]:::store
+  p2["Prometheus"]:::node -->|"remote write<br/>持續從 WAL 推送"| rcv["Mimir / Receive"]:::cp
+  rcv --> obj
+  obj --- comp["Compactor<br/>合併、降採樣"]:::cp
+  obj -->|"讀取歷史"| sg["Store Gateway"]:::cp
+  sg --> q["Querier"]:::cp
+  sc -->|"近期資料"| q
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+```
+
+## 先備知識
+
+- TSDB-01 的 WAL 與 2 小時 block。
+- PROM-05：分片後，本機告警只看到部分資料。
+- 物件儲存的特性：便宜、高延遲、以物件為單位。
+
+## 問題樹
+
+<Tree chapter="07-metrics-long-term" />
+
+## 問答
+
+<Q
+  id="LTS-01"
+  level="4"
+  bloom="Evaluate"
+  needs="PROM-05"
+  goal="依需求選架構，並能說出「最近資料在哪裡」這個關鍵差異"
+  q="你有 30 個叢集，要保留 13 個月 metrics 並能跨叢集查詢。Thanos sidecar 和 remote write 到 Mimir，你怎麼選？"
+  en="30 clusters, 13 months of retention, cross-cluster queries. How do you choose between Thanos sidecar and remote write to Mimir?"
+  hint="查「最近 5 分鐘、所有叢集」時，兩種架構分別要去哪裡拿資料？"
+  right="LTS-02｜假設你選 remote write。中央後端停機三小時會怎樣？"
+  partial="LTS-02｜你比較了元件數，但關鍵是連線方向與最近資料的位置。帶著這點看故障。"
+  wrong="「Mimir 比較新所以選它」不是理由。先說出限制條件：叢集的網路能不能被中央連入？"
+  unknown="TSDB-01｜先複習 block 何時產生，再想 sidecar 能上傳什麼。"
+>
+
+#### 面試回答
+
+關鍵差異是最近資料在哪裡。Thanos sidecar 只上傳已完成的兩小時 block，查最近資料時，中央 Querier 必須即時連到每個叢集的 sidecar；某個叢集斷線，它最近的資料就查不到。Remote write 是持續推送，資料很快就集中，但中央要承擔全部寫入負載。如果叢集不能被連入、需要多租戶隔離，我選 remote write；如果叢集少、網路互通，且想維持元件簡單，我選 sidecar。
+
+#### 深入解析
+
+|                      | Thanos sidecar        | Remote write（Mimir / Thanos Receive） |
+| -------------------- | --------------------- | -------------------------------------- |
+| 連線方向             | 中央 → 叢集（查詢時） | 叢集 → 中央（寫入時）                  |
+| 節點遺失時的資料缺口 | 最多約兩三小時未上傳  | 通常數秒到數分鐘                       |
+| 中央固定成本         | 低                    | 高：寫入路徑要一直在線                 |
+| 查詢延遲             | 受最慢的叢集影響      | 較穩定                                 |
+| 多租戶               | 較弱                  | Mimir 內建租戶與限制                   |
+
+使用 sidecar 上傳時，Prometheus 的 min / max block duration 要設成相同（2h），也就是關閉本機 compaction。否則本機與 Thanos Compactor 同時合併，會造成 block 重疊。
+
+Mimir 3.0 起，官方建議的架構是 **ingest storage**：寫入先進 Kafka，ingester 再從 partition 消費。好處是讀寫解耦，重的查詢不會拖慢寫入；代價是必須營運 Kafka。
+
+#### 取捨與限制
+
+也要先質疑需求：13 個月的**原始**資料真的有人用嗎？多數長期需求是容量規劃和 SLO 報告，保留聚合後的 series 就夠，成本差一到兩個數量級。
+
+</Q>
+
+<Q
+  id="LTS-02"
+  parent="LTS-01"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-01、LTS-01"
+  goal="理解 remote write 的緩衝來源與遺失條件，以及恢復時的壓力"
+  q="中央後端停機 3 小時後恢復。各叢集的資料會補回來嗎？恢復的那一刻會發生什麼？"
+  en="The central backend is down for 3 hours, then recovers. Does each cluster's data get backfilled? What happens at the moment of recovery?"
+  hint="remote write 的緩衝區在記憶體還是磁碟？那個檔案會保留多久？"
+  right="LTS-03｜你同時想到遺失與恢復尖峰。接著看重複資料。"
+  partial="LTS-03｜你知道 2 小時的界線，也要想到恢復時所有叢集一起追趕。接著看 HA。"
+  wrong="如果你認為「全部會補回」，請確認：WAL 會永遠保留嗎？"
+  unknown="TSDB-01｜head compaction 之後 WAL 會怎樣？"
+>
+
+#### 面試回答
+
+只會補回一部分。Remote write 是從 WAL 讀取，失敗會一直重試，但官方說明，端點停機超過約兩小時後，WAL 被截斷，還沒送出的資料就遺失，所以會有大約一小時的缺口。恢復當下，30 個叢集會同時提高 shard 數追趕，瞬間寫入量是平時的數倍，可能再次壓垮後端。本機 Prometheus 仍有完整資料，必要時可以用 block 回填。
+
+#### 深入解析
+
+```promql
+# 落後多少秒（最重要的一個指標）
+prometheus_remote_storage_queue_highest_timestamp_seconds
+  - prometheus_remote_storage_queue_highest_sent_timestamp_seconds
+```
+
+shard 的記憶體大約是 `shard 數 × (capacity + max_samples_per_send)`。後端變慢時，Prometheus 會增加 shard（上限預設 50），記憶體與連線數隨之上升。所以**中央後端的故障，會反過來增加每個叢集 Prometheus 的負載**。
+
+防護分兩端：
+
+- 發送端：降低 `max_shards`，避免恢復時打爆後端；設定 `sample_age_limit` 丟掉太舊的資料。
+- 接收端：每個租戶的寫入限制，回應 429。注意 `retry_on_http_429` 預設為 `false`，**被限流的 samples 預設直接丟棄**，這是常被忽略的資料遺失來源。
+
+#### 常見誤解
+
+「用 Prometheus agent mode 就能緩衝更久」：agent 確實會在無法送出時暫存於磁碟，但也有上限（`storage.agent.retention.max-time` 預設 4 小時），而且失去本機查詢與告警能力。
+
+#### 取捨與限制
+
+如果告警在中央評估，後端停機三小時就等於三小時沒有告警。所以關鍵告警要留在本機評估。
+
+</Q>
+
+<Q
+  id="LTS-03"
+  parent="LTS-02"
+  level="4"
+  bloom="Analyze"
+  needs="LTS-02"
+  goal="分辨寫入時去重與查詢時去重，並找出標籤設定錯誤的後果"
+  q="每個叢集有兩個 Prometheus 做 HA。上線後，中央的 QPS 圖剛好是實際的兩倍，帳單也是兩倍。為什麼？有哪兩種去重方式？"
+  en="Each cluster runs two Prometheus replicas for HA. Centrally, QPS graphs show exactly double, and so does the bill. Why, and what are the two ways to deduplicate?"
+  hint="中央後端怎麼知道兩條 series 其實是同一件事？"
+  right="LTS-04｜兩種方式的差別你掌握了。接著看儲存端的背景工作。"
+  partial="LTS-04｜你知道要設 replica label。補上兩種去重發生的時間點。接著看 compactor。"
+  wrong="「關掉一個副本」會失去 HA。副本之間的差別要用什麼表示，才能讓後端辨認？"
+  unknown="先想：兩個副本送出的 同一個 `http_requests_total` series， 有哪個 label 不同？如果完全相同或多一個不同 label，各會發生什麼？"
+>
+
+#### 面試回答
+
+兩個副本送出相同的資料，只差一個 replica label，後端把它們當成不同的 series，`sum` 時就算兩次。Mimir 用 HA tracker 在**寫入時**去重：每組副本選一個 leader，只收 leader 的資料，超過 30 秒沒收到才切換。Thanos 用 replica label 在**查詢時**去重，兩份都存。前者省儲存，後者在單一副本有缺口時能互相填補。
+
+#### 深入解析
+
+|                | 寫入時（Mimir HA tracker）        | 查詢時（Thanos Querier）          |
+| -------------- | --------------------------------- | --------------------------------- |
+| 儲存成本       | 一份                              | 兩份（可再由 compactor 離線去重） |
+| 切換時的缺口   | 預設可能達 30 秒                  | 通常可由另一副本補上              |
+| 設定錯誤的結果 | 缺少 label 時**照單全收、不去重** | 沒指定 replica label 時，圖表加倍 |
+
+第一種設定錯誤的行為特別重要：Mimir 收到缺少 cluster 或 replica label 的資料時，預設會接受。所以不會有錯誤訊息，只有帳單變貴。驗證方式是停掉一個副本，看 series 數有沒有變化。
+
+相反的錯誤更危險：**兩個不同的叢集用了相同的 cluster label**。後端會以為它們是同一組 HA，只收其中一個，另一個叢集的資料靜靜消失。
+
+#### 取捨與限制
+
+30 秒切換時間會影響查詢：若抓取間隔是 30 秒，`rate(x[1m])` 在切換時可能沒有足夠的 samples。官方建議 rate 的範圍至少是抓取間隔的四倍。
+
+</Q>
+
+<Q
+  id="LTS-04"
+  parent="LTS-03"
+  level="4"
+  bloom="Analyze"
+  needs="LTS-01"
+  goal="理解 compactor 停止時的延遲性故障，以及降採樣的真正目的"
+  q="查詢 90 天的圖表在過去兩個月越來越慢，物件儲存費用也一直上升。所有 Pod 都是 Running，沒有告警。你懷疑哪個元件？"
+  en="90-day queries have been getting slower for two months and object storage cost keeps rising. All Pods are Running with no alerts. Which component do you suspect?"
+  hint="哪個元件的工作，今天停掉今天不會有感覺，但兩個月後會？"
+  right="LTS-05｜找到了。最後談成本與全域設計。"
+  partial="LTS-05｜懷疑正確，請補上如何證明它停了多久。接著看成本。"
+  wrong="Querier 或 Store Gateway 有問題通常會立即反映。這個症狀是**逐漸**惡化，表示有什麼在累積？"
+  unknown="TSDB-01｜本機 TSDB 會合併小 block。物件儲存裡由誰來做這件事？"
+>
+
+#### 面試回答
+
+Compactor。它負責合併小 block、套用保留期限和降採樣。它停掉時，寫入和查詢都還能運作，但小 block 不斷累積：查長時間範圍要開啟的 block 越來越多，過期資料也沒有被刪。Thanos Compactor 遇到 block 重疊之類的資料錯誤時，會刻意 halt 而不 crash，所以 Pod 仍是 Running。要看它的 halted 指標與最後成功時間。
+
+#### 深入解析
+
+```promql
+thanos_compact_halted == 1
+```
+
+為什麼要停住而不是重試？因為它會刪除來源資料，在資料異常時繼續執行，可能造成永久損失。這是正確的 **fail-safe** 設計，但前提是有人告警。
+
+常見的 halt 原因：同一個 bucket 的相同資料流上跑了兩個 Compactor。Thanos 文件明確要求以單一實例執行，因為多數物件儲存沒有可靠的鎖。工作量太大時，要用 selector 依 external labels 分片，讓各實例負責不同的資料流。
+
+**降採樣的誤解**：它不是用來節省空間。Thanos 對每個原始 block 另外產生 5 分鐘與 1 小時兩種解析度，全部都保留時，總量反而增加。目的是讓一年範圍的查詢變快。真正省錢的是縮短原始資料的保留期限。
+
+另外，5 分鐘解析度要等資料超過 40 小時才產生，1 小時要超過 10 天。如果原始資料只留 24 小時，資料會在降採樣**之前**就被刪除，長期資料因此完全消失。
+
+#### 取捨與限制
+
+這類「背景工作停擺」是一整類問題：備份、憑證更新、垃圾回收、資料庫 vacuum 都一樣。監控重點不是「有沒有錯誤」，而是「距離上次成功多久」。
+
+</Q>
+
+<Q
+  id="LTS-05"
+  parent="LTS-04"
+  level="5"
+  bloom="Create"
+  needs="LTS-02、LTS-04、PROM-03"
+  goal="綜合成本、可靠性與使用需求，做出有數字依據的設計"
+  q="主管要求把監控成本砍半，但不能影響事故處理。你如何決定砍什麼？請給出你的設計。"
+  en="You're told to halve monitoring cost without hurting incident response. How do you decide what to cut? Present your design."
+  hint="事故處理時，你看的是多久以前、多細的資料？長期報表呢？"
+  right="OBS-01｜設計完整。接著進入告警：資料都有了，怎麼變成有用的通知？"
+  partial="OBS-01｜方向正確，記得先提出成本分布，再決定砍哪裡。接著看告警。"
+  wrong="平均砍一半是最糟的作法：每個用途都受損。不同用途對解析度和保留時間的需求一樣嗎？"
+  unknown="PROM-03｜先回想「未使用的 metric」這個節省來源。"
+>
+
+#### 面試回答
+
+我先量化成本分布：series 數、保留時間、查詢各佔多少，以及哪些 metric 從未被查詢。然後依用途分層：本機保留 7 到 15 天完整高解析度資料，供事故使用；中央只收 allowlist 與 recording rule 的聚合結果，保留 13 個月。最後用「過去 20 次事故實際查過的 metric」驗證，確定沒有砍掉它們。逐步推出，並保留快速恢復的開關。
+
+#### 深入解析
+
+| 用途            | 解析度                 | 保留            | 放在哪       |
+| --------------- | ---------------------- | --------------- | ------------ |
+| 事故排查        | 15–30 秒，含 Pod label | 7–15 天         | 叢集本機     |
+| 跨叢集比較、SLO | 服務層級聚合           | 90 天到 13 個月 | 中央         |
+| 容量規劃        | 每小時、叢集層級       | 1–3 年          | 中央，降採樣 |
+
+在 remote write 前用 `write_relabel_configs` 只送需要的資料，節省最大，因為同時省下網路、寫入、儲存和查詢。
+
+驗證「不影響事故處理」不能只靠承諾：從 query log 與事故報告取出實際用過的 metric，檢查是否仍在。這把主觀爭論變成可驗證的事。
+
+#### 取捨與限制
+
+代價是：叢集整個遺失時，高解析度資料也不見了，而那可能正是最需要它的時候。可以對少數關鍵 metric 例外，持續送出完整解析度。把這個風險明講，讓主管做決定，比默默承擔更好。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                    | 為什麼錯                             | 面試官會追問             |
+| ----------------------- | ------------------------------------ | ------------------------ |
+| remote write 不會掉資料 | 停機超過約 2 小時，或收到 429 時會掉 | 你怎麼發現已經掉了？     |
+| 降採樣可以省空間        | 會額外產生 block                     | 那省錢要調什麼？         |
+| Pod 是 Running 就沒事   | Compactor 會 halt 但不退出           | 還有哪些背景工作會這樣？ |
+| 全部集中到中央最好      | 中央故障會讓告警一起停               | 哪些告警該留在本機？     |
+
+## 故障情境
+
+**情境（模擬）**：中央 Mimir 正常，但某個叢集的 `rate()` 圖每隔幾分鐘就出現斷點；直接查該叢集本機的 Prometheus 則完全連續。
+
+```text
+該叢集 remote write 落後              < 5s
+cortex_ha_tracker_elected_replica_changes_total  每 5 分鐘 +1
+prometheus-0 與 prometheus-1          都正常
+prometheus-0 的 CPU throttling        45%
+```
+
+**推理**：本機連續而中央斷裂，問題在傳輸或去重。leader 頻繁切換，代表後端常常超過 30 秒沒收到目前 leader 的資料；CPU throttling 可以解釋間歇性停頓。
+
+**需要交叉驗證**：throttling 的時間點是否真的與切換吻合；也要排除 leader 所在節點的網路問題。**處置**：提高 CPU limit 是假設的驗證實驗；如果切換停止，才能說因果成立。順帶檢查儀表板的 rate 範圍是否太短，放大了缺口。
+
+## 熟練度評估
+
+| Level | 你能做到                                                      |
+| ----- | ------------------------------------------------------------- |
+| 2     | 說明 sidecar 與 remote write 的資料路徑                       |
+| 3     | 設定 HA 去重並驗證它真的生效（LTS-03）                        |
+| 4     | 判斷停機後的資料遺失範圍（LTS-02）與 compactor 停擺（LTS-04） |
+| 5     | 依用途設計分層保留，並提出可驗證的成本方案（LTS-05）          |
+
+**Hands-on 驗證**：用 Docker Compose 跑 Prometheus 與 Mimir（monolithic）。停掉 Mimir 十分鐘再啟動，觀察落後指標、shard 數與回補；再設很低的租戶限制觸發 429，確認資料真的遺失。
+
+## 複習題
+
+<R
+  id="LTS-51"
+  from="LTS-02"
+  q="服務把事件先寫本機磁碟佇列，再送到中央 API。中央停機半天後恢復，結果又立刻倒下。為什麼？"
+>
+
+恢復瞬間所有 client 同時送出累積的資料（thundering herd），量遠高於平時。對策是限制每個 client 的追趕速率、加入 jitter、讓中央以明確的背壓拒絕，並優先處理新資料。另外要確認本機佇列的上限，超過時會丟什麼。
+
+</R>
+
+<R
+  id="LTS-52"
+  from="LTS-04"
+  q="PostgreSQL 查詢在三個月內逐漸變慢，沒有錯誤，資料量只增加一點。跟 Compactor 停擺有什麼相似的原因？"
+>
+
+可能是 autovacuum 沒有跟上，dead tuples 與膨脹不斷累積。常見原因是長時間交易或被遺忘的 replication slot 擋住清理。同樣是「背景維護停擺，症狀延遲出現」，要監控最後一次 vacuum 的時間與 dead tuple 比例，而不是等查詢變慢。
+
+</R>
+
+<R
+  id="LTS-53"
+  from="LTS-03"
+  q="兩個地區的服務不小心用了相同的 `service.instance.id` 上報 telemetry。可能會出現什麼怪現象？"
+>
+
+兩個來源被當成同一個，counter 值在兩者之間跳動，`rate` 會把每次下降都當成重啟，產生巨大的假流量；若有去重機制，其中一方會消失。身分標籤必須全域唯一，並且要能偵測重複。
+
+</R>
+
+## 參考資料
+
+- [Remote write tuning](https://prometheus.io/docs/practices/remote_write/)、[Prometheus agent](https://prometheus.io/docs/prometheus/latest/prometheus_agent/)
+- [Thanos Sidecar](https://thanos.io/tip/components/sidecar.md/)、[Thanos Compactor](https://thanos.io/tip/components/compact.md/)
+- [Mimir 架構](https://grafana.com/docs/mimir/latest/get-started/about-grafana-mimir-architecture/)、[HA deduplication](https://grafana.com/docs/mimir/latest/configure/configure-high-availability-deduplication/)

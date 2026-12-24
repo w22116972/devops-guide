@@ -1,0 +1,400 @@
+---
+title: 06 · Prometheus 大叢集瓶頸
+description: Cardinality 從哪裡來、如何定位與治理、查詢與規則的過載，以及何時該分片。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+大叢集中，Prometheus 的壓力很少來自「Pod 太多」本身，而是 **Pod 數 × 每個 Pod 的 series 數 × 汰換速度**，再加上沒有人負責的查詢。這章的主軸是：先量測、找到擁有者，再決定要丟掉、聚合，還是分片。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: Prometheus 過載的來源與對策
+  accDescr: 高 cardinality 與 churn 增加 head 記憶體，昂貴查詢與規則消耗 CPU 和記憶體，兩者都可能導致 OOM。對策依序是量測、限制、聚合與分片。
+  card["cardinality（label 組合）<br/>churn（Pod 汰換）"]:::ext --> mem["head 記憶體"]:::cp
+  query["昂貴查詢<br/>規則評估"]:::ext --> res["查詢記憶體 / CPU"]:::cp
+  mem --> oom["OOM / 監控盲區"]:::fail
+  res --> oom
+  oom -. "依序處理" .-> fix["量測 → 限制 → 聚合 → 分片"]:::node
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- TSDB-02、TSDB-03：series 與 churn 對記憶體的影響。
+- `relabel_configs`（抓取前，決定 target）與 `metric_relabel_configs`（抓取後，決定 series）的差別。
+
+## 問題樹
+
+<Tree chapter="06-prometheus-scale" />
+
+## 問答
+
+<Q
+  id="PROM-01"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-02、TSDB-03"
+  goal="能否用資料找出來源，並以乘法估算 cardinality"
+  q="Prometheus 的 series 一週內從 300 萬變成 900 萬，叢集規模沒變。你怎麼找出是誰造成的？"
+  en="Series count grew from 3M to 9M in a week with no change in cluster size. How do you find out who caused it?"
+  hint="Prometheus 自己就能告訴你哪個 metric 名稱、哪個 label 的值最多。"
+  right="PROM-02｜你找到了：某服務加了 `user_id` label。現在怎麼處理，而且不影響其他團隊？"
+  partial="PROM-06｜你會看最大的 metric，但「最大」不等於「新增的」，要和一週前比較。先建立基準：正常的大叢集該有多少？"
+  wrong="先別加記憶體。沒有找到來源之前，加多少都可能再被用完。Prometheus 有哪個 API 會列出 cardinality 統計？"
+  unknown="TSDB-02｜先確認你知道一條 series 是怎麼定義的。"
+>
+
+#### 面試回答
+
+先看 `/api/v1/status/tsdb`，它會列出 series 最多的 metric、值最多的 label。接著用 `scrape_samples_post_metric_relabeling` 依 job 比較現在與一週前，找出**成長最多**的 job，而不是絕對值最大的。鎖定 metric 後，看哪個 label 的值特別多，再對照那段時間該服務的發布紀錄。最後要能指出擁有者是哪個團隊。
+
+#### 深入解析
+
+Cardinality 是相乘的：`method(5) × status(8) × path(200) × pod(100) × bucket(12) = 960 萬`。每個 label 單獨看都合理，乘起來就爆炸。所以 review 新 metric 時，問的不是「這個 label 有幾種值」，而是「加上它之後總數乘以多少」。
+
+先分辨兩種成長：
+
+| 型態               | 特徵                      | 原因                                 |
+| ------------------ | ------------------------- | ------------------------------------ |
+| Active series 變多 | 階梯式上升後持平          | 新 label、新 exporter、更多 bucket   |
+| Churn 變多         | 鋸齒狀，compaction 後下降 | 部署變頻繁、短命 Pod、label 含版本號 |
+
+#### 實務範例
+
+```promql
+# 各 job 一週內增加的 samples（約等於 series 數）
+topk(10,
+  sum by (job) (scrape_samples_post_metric_relabeling)
+  - sum by (job) (scrape_samples_post_metric_relabeling offset 1w)
+)
+# 建立 series 最快的 job
+topk(10, sum by (job) (sum_over_time(scrape_series_added[1h])))
+```
+
+小心：`count by (__name__) ({__name__=~".+"})` 會讀取全部 series，在快要 OOM 的伺服器上執行，可能就是壓垮它的查詢。優先用 status API。
+
+#### 取捨與限制
+
+status API 只統計 head，看的是目前狀態。要知道長期趨勢，得把 job 層級的 series 數記錄下來並告警。
+
+</Q>
+
+<Q
+  id="PROM-02"
+  parent="PROM-01"
+  level="4"
+  bloom="Evaluate"
+  needs="PROM-01"
+  goal="選對止血的位置，並理解丟 label 可能造成錯誤資料"
+  q="你想馬上止血，於是用 `labeldrop` 移除 `user_id`。結果 metrics 數字變得很奇怪，log 出現 duplicate sample。為什麼？應該怎麼做？"
+  en="To stop the bleeding you labeldrop user_id. Now the numbers look wrong and logs show duplicate samples. Why, and what should you do instead?"
+  hint="移除 label 之後，原本 1,000 條不同的 series 會變成什麼？Prometheus 會替你加總嗎？"
+  right="PROM-03｜你理解 relabel 不會聚合。那要怎麼從制度上預防？"
+  partial="PROM-03｜你知道不能這樣做。補充正確的止血方式：先丟掉整個 metric。接著談治理。"
+  wrong="`labeldrop` 不是 `sum without`。把兩筆只差 `user_id` 的 sample 拿掉那個 label，畫出來看看是什麼。"
+  unknown="PROM-01｜先弄清楚 label 如何組成 series 的身分。"
+>
+
+#### 面試回答
+
+relabel 只改 label，不做加總。拿掉 `user_id` 後，同一次抓取中會有上千筆身分完全相同的 sample，Prometheus 只接受第一筆，其他被當成 duplicate 丟掉，所以數字是**某一個隨機使用者**的值，不是總和。止血應該丟掉整個 metric，或對該 job 設 `sample_limit`；根治是由應用程式移除這個 label。
+
+#### 深入解析
+
+| 方法                               | 作用點         | 適合                                 | 風險                              |
+| ---------------------------------- | -------------- | ------------------------------------ | --------------------------------- |
+| `metric_relabel_configs` 的 `drop` | 抓取後、寫入前 | 立即止血                             | 該 metric 完全沒有資料            |
+| `labeldrop`                        | 同上           | 移除**多餘而且不影響唯一性**的 label | 造成重複、數字錯誤                |
+| `sample_limit`                     | 整個 target    | 自動防護                             | 超過時**整次抓取失敗**，`up` 變 0 |
+| 修改 instrumentation               | 應用程式       | 根治                                 | 需要發布                          |
+
+`sample_limit` 的行為容易被誤會：它不是截斷，是整次抓取都視為失敗。所以同一個 target 的正常 metrics 也會消失。這是刻意的：寧可一個服務失去監控，也不要全部人都失去。設定時要搭配 `PrometheusScrapeSampleLimitHit` 這類告警。
+
+另外，`metric_relabel_configs` 是在抓取與解析之後才執行，丟掉的 series 省下儲存與記憶體，但沒省下網路與解析成本。
+
+#### 實務範例
+
+```yaml
+metric_relabel_configs:
+  - source_labels: [__name__]
+    regex: 'checkout_request_duration_seconds_bucket'
+    action: drop
+```
+
+#### 取捨與限制
+
+丟掉 metric 前，先查是否有告警或 HPA 依賴它。靜悄悄地弄壞一個告警，比多花記憶體更危險，因為缺值不會觸發（TSDB-06）。
+
+</Q>
+
+<Q
+  id="PROM-03"
+  parent="PROM-02"
+  level="5"
+  bloom="Create"
+  needs="PROM-02"
+  goal="把技術限制轉成有擁有者、有回饋的治理機制"
+  q="你們有 150 個團隊共用監控平台。每個月都有人不小心打爆它。設計一套機制，讓你不必每次半夜處理。"
+  en="150 teams share the monitoring platform and someone blows it up every month. Design a system so you stop getting paged for it."
+  hint="目前成本由誰承擔？造成問題的人什麼時候才會知道？"
+  right="PROM-04｜治理面完整。接著是另一半的負載：查詢。"
+  partial="PROM-04｜你有限制，但也要有回饋，團隊才會改。接著看查詢端。"
+  wrong="「寫文件請大家注意」已經證明無效。想想：在哪一個時間點，錯誤的 label 最便宜就能被擋下來？"
+  unknown="PROM-02｜從你剛才用的止血工具開始，想想怎麼讓它們事前就位。"
+>
+
+#### 面試回答
+
+核心是讓成本對應到擁有者。第一，每個團隊有 series 配額，以 `sample_limit` 或後端的租戶限制執行，超過時只影響自己。第二，儀表板顯示各團隊的用量與成長，接近配額先通知該團隊，不是通知我。第三，在 CI 對服務的 `/metrics` 做檢查，擋下已知危險的 label。第四，提供替代方案：要看單一使用者，請用 logs 或帶 exemplar 的 traces。
+
+#### 深入解析
+
+| 層次   | 機制                                                    | 目的           |
+| ------ | ------------------------------------------------------- | -------------- |
+| 事前   | CI 檢查 label 名稱、單一 metric 的 series 數            | 最便宜的攔截點 |
+| 執行時 | `sample_limit`、`label_limit`、`target_limit`、租戶上限 | 限制爆炸半徑   |
+| 事後   | 用量報表、未使用 metric 清單                            | 持續改善       |
+
+「未使用的 metric」常是最大的節省來源：把所有儀表板、告警、recording rule 引用的 metric 列出來，跟實際收集的比較。許多環境中，大部分的 series 從未被查詢過。改用 allowlist（只保留需要的）比 denylist 更有效，代價是事故時可能發現需要的指標沒收。
+
+#### 實務範例
+
+依 job 計算配額使用率，在 80% 時通知擁有者：
+
+```promql
+sum by (team) (scrape_samples_post_metric_relabeling) / on (team) team_series_quota > 0.8
+```
+
+其中 `team_series_quota` 是平台自己提供的指標，不是內建的。
+
+#### 取捨與限制
+
+配額太緊，團隊會為了省 series 而犧牲可觀測性，事故時就看不到東西。應該預留合理餘裕，並讓提高配額是簡單的 PR，而不是漫長的審批。
+
+</Q>
+
+<Q
+  id="PROM-04"
+  parent="PROM-03"
+  level="4"
+  bloom="Analyze"
+  needs="TSDB-05"
+  goal="理解查詢成本的組成，並分辨 recording rule 與限制參數的角色"
+  q="Prometheus 平時記憶體 20 GB，每天早上 9 點會衝到 60 GB 然後 OOM，但 series 數沒有變化。你懷疑什麼？怎麼證明和解決？"
+  en="Memory sits at 20 GB but spikes to 60 GB every day at 9 am and OOMs, while series count is flat. What do you suspect, and how do you prove and fix it?"
+  hint="早上九點，人們會打開什麼？他們的時間範圍選多長？"
+  right="PROM-05｜查詢端控制住了。若資料真的成長到單機放不下呢？"
+  partial="PROM-05｜懷疑正確，請補上證據來源（query log）。接著看單機極限。"
+  wrong="series 沒變，所以不是寫入端。記憶體還會用在哪裡？"
+  unknown="TSDB-01｜回到知識地圖：除了寫入路徑，還有哪條路徑會讀取大量資料？"
+>
+
+#### 面試回答
+
+我懷疑是查詢。series 數平穩表示寫入端沒變，時間又與上班一致，可能是大家打開 30 天範圍、涵蓋全部 Pod 的儀表板。我會開啟 query log，比對 OOM 前的查詢與載入的 sample 數。解法是用 recording rule 預先聚合常用查詢、降低 `--query.max-samples` 讓單一查詢先失敗、限制並行，並把長期查詢移到有降採樣和快取的後端。
+
+#### 深入解析
+
+查詢成本約為：**符合的 series 數 × 時間範圍 ÷ 抓取間隔**。5 萬條 series、7 天、每 30 秒一個 sample：`50,000 × 20,160 ≈ 10 億` samples。
+
+`--query.max-samples` 預設 5,000 萬，防的是單一查詢。但 `--query.max-concurrency` 預設 20，所以最壞情況是 20 個查詢各自都接近上限，**單一查詢合法，加起來卻 OOM**。
+
+Recording rule 有效的原因是把成本從「每次查詢 × 每個人」變成「每個間隔一次」，而且結果的 cardinality 低很多。但它也會被濫用：上千條昂貴規則會變成固定負載。檢查 `prometheus_rule_group_last_duration_seconds` 是否超過該 group 的 interval；超過會漏評估，告警也會跟著漏。
+
+#### 實務範例
+
+```yaml
+groups:
+  - name: api-aggregations
+    interval: 30s
+    rules:
+      - record: job:http_requests:rate5m
+        expr: sum by (job, status) (rate(http_requests_total[5m]))
+```
+
+#### 取捨與限制
+
+告警規則和人的查詢競爭同一台機器，代表一個人開儀表板就可能讓告警停擺。大型環境應把規則評估與互動查詢分開，例如由獨立的查詢層服務使用者。
+
+</Q>
+
+<Q
+  id="PROM-05"
+  parent="PROM-04"
+  level="5"
+  bloom="Evaluate"
+  needs="PROM-03、PROM-04"
+  goal="比較分片方式，並理解分片後查詢與告警的語意變化"
+  q="清理之後仍有 2,500 萬 active series，單機放不下。你會怎麼分片？分片之後，原本的告警規則還會正確嗎？"
+  en="After cleanup you still have 25M active series, too many for one server. How do you shard, and will your existing alert rules still be correct?"
+  hint="依 target 雜湊分片後，同一個服務的 Pod 會在同一台嗎？那 `sum(rate(...))` 會算出什麼？"
+  right="LTS-01｜你看出需要全域查詢。進入長期儲存與全域視圖。"
+  partial="LTS-01｜分片方式合理，但要說明告警規則放在哪裡評估。接著看全域層。"
+  wrong="直接加副本不是分片：兩個副本各抓全部 targets，記憶體不會減少。怎麼讓每台只負責一部分？"
+  unknown="SCALE-04｜回想 Argo CD 的分片單位。Prometheus 可以用什麼當單位？"
+>
+
+#### 面試回答
+
+兩種方式。依功能分片：基礎設施、平台、各業務各一台，好處是規則所需資料都在同一台，本機評估仍正確。依 target 雜湊分片：用 `hashmod` 平均分配，負載均勻，但同一服務的 Pod 散落各台，本機的 `sum` 只是部分值，告警會錯。所以我先做功能分片；若某一片仍過大，再在該片內雜湊，並把聚合類告警搬到能看到全部分片的 ruler 評估。
+
+#### 深入解析
+
+具體會怎麼錯？假設告警是「總錯誤率 > 5%」，雜湊成 3 片，錯誤集中在其中一片的 Pod：
+
+- 那一片看到 15%，觸發告警；另外兩片 0%。結果是**誤報或嚴重度錯誤**。
+- 若告警是「總 QPS < 1000」，每一片都只看到三分之一，全部誤報。
+- `absent()` 類的規則，在沒有分到該 target 的分片上會永遠成立。
+
+|          | 功能分片 | 雜湊分片                                           |
+| -------- | -------- | -------------------------------------------------- |
+| 負載平均 | 不平均   | 平均                                               |
+| 本機規則 | 多數正確 | 只有針對單一 target 的規則正確                     |
+| 增加分片 | 需規劃   | 改 modulus，target 會重新分配，造成一次 churn 高峰 |
+
+kube-state-metrics 是特例：它一個 Pod 就輸出整個叢集的狀態，雜湊 target 沒有用，要用它自己的 `--shard` / `--total-shards`，以物件 UID 分配。
+
+#### 實務範例
+
+```yaml
+relabel_configs:
+  - source_labels: [__address__]
+    modulus: 3
+    target_label: __tmp_hash
+    action: hashmod
+  - source_labels: [__tmp_hash]
+    regex: '0' # 每個分片不同
+    action: keep
+```
+
+#### 取捨與限制
+
+告警移到全域層會增加依賴：網路或物件儲存有問題時，告警可能延遲或停擺。因此**關鍵的、單一 target 層級的告警（例如 target down）留在本機**，全域聚合才放上層。
+
+</Q>
+
+<Q
+  id="PROM-06"
+  parent="PROM-01"
+  level="4"
+  bloom="Analyze"
+  needs="PROM-01"
+  goal="知道 Kubernetes 環境的主要 series 來源，並判斷可以丟掉什麼"
+  q="一個 3,000 節點的叢集，還沒算任何業務指標，就已經有 1,200 萬 series。它們大概從哪裡來？你會先砍哪一塊？"
+  en="A 3,000-node cluster already has 12M series before any application metrics. Where do they come from, and what do you cut first?"
+  hint="每個節點、每個容器、每個 Kubernetes 物件各由誰輸出指標？"
+  right="PROM-05｜你能估算來源。清理後仍太大時，就要分片。"
+  partial="PROM-02｜你說出主要來源了。動手刪之前，先確認你知道怎麼丟才安全。"
+  wrong="node_exporter 每個節點約一千多條，3,000 節點也只有數百萬。還有哪個來源是跟**容器數**相乘的？"
+  unknown="PROM-01｜先用乘法練習估算一個 metric 的 series 數。"
+>
+
+#### 面試回答
+
+主要有三個：kubelet 的 cAdvisor，跟容器數相乘；kube-state-metrics，跟物件數和狀態種類相乘；API server、etcd 等控制平面的 histogram，跟 verb、resource、bucket 相乘。先砍 cAdvisor 中沒人用的指標和空 container label 的重複資料，再砍 API server 沒用到的 histogram bucket。砍之前，先用儀表板與告警的引用清單確認沒有人在用。
+
+#### 深入解析
+
+粗估（實際數字隨版本與設定變動，要以自己的環境為準）：
+
+| 來源               | 大致公式                        | 3,000 節點、9 萬 Pod |
+| ------------------ | ------------------------------- | -------------------- |
+| cAdvisor           | 容器數 × 數十                   | 數百萬               |
+| kube-state-metrics | Pod 數 × 數十，加上其他物件     | 數百萬               |
+| node_exporter      | 節點數 × 約一千以上             | 數百萬               |
+| 控制平面           | verb × resource × bucket × 副本 | 數十萬到數百萬       |
+
+kube-state-metrics 有個特性：狀態型指標每種 phase 都輸出一條，例如 `kube_pod_status_phase` 每個 Pod 有 5 條，其中 4 條的值是 0。
+
+預設它不輸出所有 Kubernetes labels 正是為了避免爆炸；用 `--metric-labels-allowlist` 開啟時，要列出具體的 label，不要用 `*`。
+
+#### 取捨與限制
+
+這些是事故時最常用的資料，不能只看「平常沒人查」就刪。可行的折衷是本機保留完整資料但時間短，長期儲存只送聚合後的版本。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                                | 為什麼錯                          | 面試官會追問             |
+| ----------------------------------- | --------------------------------- | ------------------------ |
+| `labeldrop` 會自動加總              | 會產生重複身分的 series，只留一筆 | 要加總該用什麼？         |
+| `sample_limit` 只會截掉多出來的部分 | 整次抓取失敗                      | 為什麼這樣設計比較好？   |
+| 加副本可以分攤負載                  | 副本各抓全部 targets              | 分片與複製差在哪？       |
+| 有了 recording rule 就能省記憶體    | 原始 series 仍在，只省查詢        | 要怎麼才能丟掉原始資料？ |
+
+## 故障情境
+
+**情境（模擬）**：告警系統整晚安靜，早上才發現 02:00–05:00 有服務異常卻沒有通知。Prometheus 一直是 Running。
+
+```text
+prometheus_rule_group_last_duration_seconds{group="slo"}   95s
+prometheus_rule_group_interval_seconds{group="slo"}        30s
+prometheus_rule_group_iterations_missed_total              持續增加
+prometheus_tsdb_head_series                                平穩
+01:50 變更：新增 300 條 SLO recording rules 到同一個 group
+```
+
+**推理**：規則評估要 95 秒，間隔卻只有 30 秒，大量評估被跳過。同一 group 內的規則依序執行，新加的規則拖慢了後面的告警規則。
+
+**還需確認**：SLO 告警的 `for` 是否因評估間隔變長而一直沒達成；以及規則慢是因為規則數量，還是其中一條特別昂貴（用 `/api/v1/rules` 看每條的 evaluationTime）。**處置**：把告警與昂貴的聚合拆到不同 group，並替 `iterations_missed` 設告警。這個案例的教訓是：**process 活著不等於功能正常**。
+
+## 熟練度評估
+
+| Level | 你能做到                                                             |
+| ----- | -------------------------------------------------------------------- |
+| 2     | 用乘法估算一個 metric 的 series 數                                   |
+| 3     | 找出成長來源並安全地丟棄（PROM-01、PROM-02）                         |
+| 4     | 分辨寫入端與查詢端造成的 OOM（PROM-04）                              |
+| 5     | 設計多團隊治理機制（PROM-03），並說明分片後哪些告警會失真（PROM-05） |
+
+**Hands-on 驗證**：兩個 Prometheus 用 `hashmod` 分片抓取同一個有 6 個副本的服務，並在兩邊載入相同的「總 QPS 過低」告警。觀察誤報，再把規則移到能查詢兩邊的 Thanos Querier 加 Ruler，確認修正。
+
+## 複習題
+
+<R
+  id="PROM-51"
+  from="PROM-02"
+  q="Loki 裡有人把 `trace_id` 設成 label，查詢變得極慢。和 Prometheus 的 cardinality 問題一樣嗎？解法呢？"
+>
+
+原理相同：每組 label 是一條 stream，高 cardinality 造成大量小 chunk 與龐大索引。但解法不同：log 內容本來就可以過濾，所以把 `trace_id` 放在 log 內容或 structured metadata，仍能查詢。Metrics 沒有「內容」可放，只能移到其他訊號。
+
+</R>
+
+<R
+  id="PROM-52"
+  from="PROM-04"
+  q="資料倉儲每天早上九點變慢，而資料量沒有變。用 Prometheus 查詢問題的思路，你會先查什麼、怎麼解決？"
+>
+
+先看查詢歷史，不看寫入：九點多半是排程報表與儀表板同時重新整理。找出重複執行的昂貴查詢，做成預先聚合的表（對應 recording rule），錯開排程，並為不同用途設資源群組與查詢上限，避免報表拖垮關鍵工作。
+
+</R>
+
+<R
+  id="PROM-53"
+  from="PROM-05"
+  q="你把資料庫依 user_id 雜湊分成 8 個 shard。原本的「總訂單數小於門檻」檢查在每個 shard 執行。會怎樣？"
+>
+
+每個 shard 只看到約八分之一，幾乎全部誤報，跟雜湊分片後的本機告警相同。全域聚合必須在能看到所有 shard 的層級計算。每個 shard 適合做的是局部健康檢查，例如複寫延遲。
+
+</R>
+
+## 參考資料
+
+- [TSDB Stats API](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats)、[scrape_config limits](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config)
+- [Recording rules](https://prometheus.io/docs/practices/rules/)、[Instrumentation：不要濫用 label](https://prometheus.io/docs/practices/instrumentation/#do-not-overuse-labels)
+- [kube-state-metrics sharding](https://github.com/kubernetes/kube-state-metrics#horizontal-sharding)、[Prometheus mixin 告警](https://github.com/prometheus/prometheus/tree/main/documentation/prometheus-mixin)
+- [Loki cardinality](https://grafana.com/docs/loki/latest/get-started/labels/cardinality/)

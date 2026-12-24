@@ -1,0 +1,373 @@
+---
+title: 08 · 告警、Logs 與 Traces
+description: Burn-rate 告警、告警風暴、Alertmanager HA、監控的監控、log 成本與 tail sampling。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+收集資料不是目的，**在正確的時間叫醒正確的人，並讓他能快速縮小範圍**才是。這章從告警設計開始，處理告警風暴與監控自身的可靠性，再到 logs 和 traces 的成本取捨。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: 從 SLI 到根因的訊號路徑
+  accDescr: SLI 產生 burn rate 告警，經 Alertmanager 分組、抑制、路由後通知值班者；值班者由 metrics 找到範圍，經 exemplar 連到 trace，再由 trace ID 找到 logs。外部 dead man's switch 監控整條告警路徑。
+  sli["SLI / burn rate"]:::node --> am["Alertmanager<br/>分組、抑制、路由"]:::cp
+  am --> p["值班者"]:::ext
+  p --> m["Metrics<br/>哪裡、多嚴重"]:::node
+  m -->|"exemplar"| t["Traces<br/>哪一段"]:::net
+  t -->|"trace_id"| l["Logs<br/>為什麼"]:::store
+  am -. "Watchdog" .-> ext["外部 dead man's switch"]:::fail
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- SLI、SLO 與 error budget 的定義。
+- TSDB-05 的 `rate`，TSDB-06 的「缺值不等於 0」。
+
+## 問題樹
+
+<Tree chapter="08-alerting-logs-traces" />
+
+## 問答
+
+<Q
+  id="OBS-01"
+  level="4"
+  bloom="Analyze/Evaluate"
+  needs="TSDB-05、SLO 基礎"
+  goal="能推導 burn rate 門檻，而不只背 14.4"
+  q="SLO 是 30 天 99.9%。告警「錯誤率超過 0.1% 持續 5 分鐘就 page」有什麼問題？你會怎麼設計？"
+  en="Your SLO is 99.9% over 30 days. What's wrong with paging when error rate exceeds 0.1% for 5 minutes, and how would you design it instead?"
+  hint="剛好 0.1% 的錯誤率，會在多久之後用完整個月的預算？值得半夜叫醒人嗎？"
+  right="OBS-02｜推導清楚。現在一次出現 800 個告警，怎麼辦？"
+  partial="OBS-02｜你知道 burn rate，請能算出 14.4 怎麼來。接著看告警風暴。"
+  wrong="先算一次：錯誤率一直是 0.1% 時，30 天後剛好用完預算，完全符合 SLO。那 5 分鐘的 0.1% 代表什麼？"
+  unknown="先算 99.9% 的 30 天允許多少完全中斷的分鐘數（約 43 分鐘），再想 5 分鐘 0.1% 錯誤用掉其中多少。"
+>
+
+#### 面試回答
+
+0.1% 正好是預算允許的速率，持續 5 分鐘只用掉約 0.01% 的月預算，卻把人叫醒，精準度很差。我會用 burn rate：預算消耗速度是允許值的幾倍。例如 1 小時內用掉 2% 的月預算就 page，換算是 14.4 倍，也就是錯誤率 1.44%。再加一個 5 分鐘短視窗，確保問題還在發生。慢速消耗，例如 3 天用掉 10%，則只開 ticket。
+
+#### 深入解析
+
+**14.4 的推導**：30 天是 720 小時。1 小時用掉 2% → `0.02 × 720 / 1 = 14.4`。同理，6 小時用掉 5% → `0.05 × 720 / 6 = 6`。
+
+| 嚴重度 | 長視窗 | 短視窗 | Burn rate | 用掉的預算 |
+| ------ | ------ | ------ | --------- | ---------- |
+| Page   | 1h     | 5m     | 14.4      | 2%         |
+| Page   | 6h     | 30m    | 6         | 5%         |
+| Ticket | 3d     | 6h     | 1         | 10%        |
+
+兩個視窗各有作用：長視窗避免短暫尖峰誤報；短視窗讓問題修復後告警能**很快解除**，不必等一小時的平均降下來。
+
+#### 實務範例
+
+```yaml
+- alert: CheckoutErrorBudgetFastBurn
+  expr: |
+    job:slo_errors:ratio_rate1h{job="checkout"} > (14.4 * 0.001)
+    and
+    job:slo_errors:ratio_rate5m{job="checkout"} > (14.4 * 0.001)
+  labels: { severity: page }
+```
+
+#### 取捨與限制
+
+低流量服務會失效：每小時只有 10 個請求時，1 個錯誤就是 10%。可以加入最低請求數條件、用合成流量補足，或把多個小服務合併計算。
+
+</Q>
+
+<Q
+  id="OBS-02"
+  parent="OBS-01"
+  level="4"
+  bloom="Analyze"
+  needs="OBS-01"
+  goal="分辨分組、抑制、靜音，並處理依賴失敗造成的告警風暴"
+  q="一個可用區斷網，值班者 5 分鐘內收到 800 則通知，反而漏看資料庫切換失敗。你怎麼改善？"
+  en="An AZ loses networking; on-call gets 800 notifications in five minutes and misses the one about a failed database failover. How do you fix this?"
+  hint="800 則裡面，有幾個不同的原因？哪些是另一個的結果？"
+  right="OBS-03｜通知整理好了。那 Alertmanager 自己的可靠性呢？"
+  partial="OBS-03｜你會分組，再補上抑制和「以症狀告警」。接著看 Alertmanager。"
+  wrong="「調高門檻」會讓平時也漏報。這裡的問題是同一原因的重複通知，而不是門檻。"
+  unknown="如果 200 個 Pod 都在同一個掛掉的節點，你希望收到幾則通知？Alertmanager 用什麼把它們合成一則？"
+>
+
+#### 面試回答
+
+先減少來源：page 只用使用者症狀，Pod 重啟這類原因型訊號改放儀表板。再處理剩下的：用 `group_by` 依叢集與可用區合併成一則；用 inhibition 讓「可用區不可達」抑制該區所有下游告警。資料庫切換失敗要有獨立的高優先路由，且不在被抑制範圍內。事後檢視這 800 則，凡是沒人採取行動的，就刪掉或降級。
+
+#### 深入解析
+
+| 機制       | 作用             | 用錯的後果                     |
+| ---------- | ---------------- | ------------------------------ |
+| Grouping   | 多則合成一則     | `group_by` 含 `pod` 等於沒分組 |
+| Inhibition | A 發生時不通知 B | 範圍太寬會藏住獨立故障         |
+| Silence    | 人工暫停         | 沒有到期日或範圍太大，會遺忘   |
+
+Inhibition 規則一定要用 `equal` 限制範圍。漏掉 `equal: [cluster, zone]`，A 區故障就會抑制 **B 區**的告警。
+
+三個時間參數也常被混淆：`group_wait` 是第一則送出前等多久收集同伴；`group_interval` 是群組有新告警時多久才更新；`repeat_interval` 是沒變化時多久重複提醒。
+
+#### 實務範例
+
+```yaml
+inhibit_rules:
+  - source_matchers: ['alertname="ZoneUnreachable"']
+    target_matchers: ['severity="warning"'] # 不抑制 critical
+    equal: ['cluster', 'zone']
+```
+
+#### 取捨與限制
+
+抑制以已知的依賴關係為前提，但事故常來自未知的關係。所以只抑制低嚴重度，讓高嚴重度永遠能通過。
+
+</Q>
+
+<Q
+  id="OBS-03"
+  parent="OBS-02"
+  level="4"
+  bloom="Analyze"
+  needs="OBS-02"
+  goal="理解 Alertmanager 選擇可用性優先，以及負載平衡為何會破壞它"
+  q="你部署了 3 個 Alertmanager，前面放一個 load balancer，Prometheus 只指向它。結果有時收到重複通知，有時漏掉。錯在哪裡？"
+  en="You run three Alertmanagers behind a load balancer, with Prometheus pointing at the LB. Sometimes you get duplicates, sometimes misses. What's wrong?"
+  hint="Alertmanager 之間會同步什麼？會同步「收到的告警」嗎？"
+  right="OBS-04｜正確。那如果整條告警路徑都斷了，誰會知道？"
+  partial="OBS-04｜你知道不該放 LB，請補上原因：同步的不是告警本身。接著看監控的監控。"
+  wrong="一般無狀態服務放 LB 是對的。Alertmanager 的狀態裡，哪些會複製、哪些不會？"
+  unknown="假設告警只送到 AM-1，AM-1 在通知前當機。AM-2 知道有這則告警嗎？"
+>
+
+#### 面試回答
+
+Prometheus 應該直接把告警送給**所有** Alertmanager，不能經過 LB。叢集之間 gossip 的是 silence 與「已通知」紀錄，不是告警本身。經過 LB 時，每個實例只看到部分告警：分組與抑制不完整，收到告警的那個當機就漏報。至於偶爾重複，是設計如此：網路分割時，它寧可重複通知，也不漏掉。
+
+#### 深入解析
+
+正常的去重流程：每個實例都收到相同告警，並依自己在叢集中的位置等待不同時間。第一個送出後，把紀錄 gossip 出去，其他的看到就不送。gossip 延遲或網路分割時，就會重複。
+
+這是典型的 **at-least-once + fail open** 選擇。官方文件把「寧可重複也不要漏掉」列為設計目標。因此下游要能接受重複，例如 PagerDuty 使用 dedup key。
+
+檢查方式：每個實例的 `alertmanager_cluster_members` 都應等於 3。Kubernetes 中常見的錯誤是 NetworkPolicy 只開了 9093，沒開 gossip 用的 9094（TCP 與 UDP），結果三個實例各自為政，每則告警都收到三次。
+
+#### 取捨與限制
+
+把 Prometheus 的 HA 副本指向同一組 Alertmanager 時，兩者的告警 label 必須一致，才能去重。要用 `alert_relabel_configs` 移除 `replica` label。
+
+</Q>
+
+<Q
+  id="OBS-04"
+  parent="OBS-03"
+  level="4"
+  bloom="Create"
+  needs="OBS-03、TSDB-04"
+  goal="設計獨立故障域的 dead man's switch，並找出盲點"
+  q="「誰來監控監控系統？」請設計一個機制，讓 Prometheus、Alertmanager、甚至整個叢集消失時，你仍會在 5 分鐘內知道。"
+  en="Who monitors the monitoring? Design something that tells you within five minutes if Prometheus, Alertmanager, or the whole cluster disappears."
+  hint="系統壞掉時不能主動通知你。那可不可以反過來，利用「沒有收到」？"
+  right="OBS-05｜路徑完整。接著談另外兩種訊號，先從成本最高的 logs 開始。"
+  partial="OBS-05｜想法正確。確認你的外部檢查跟被監控的系統沒有共同依賴。接著看 logs。"
+  wrong="在同一個叢集再跑一個 Prometheus 監控第一個，叢集斷網時兩個都沒用。獨立性在哪裡？"
+  unknown="TSDB-06｜先回想：沒有資料時，一般告警會觸發嗎？"
+>
+
+#### 面試回答
+
+用 dead man's switch。Prometheus 設一條永遠觸發的 Watchdog 告警，經過 Alertmanager，每分鐘送到**外部**服務；外部服務幾分鐘沒收到就通知值班者。這樣一次驗證整條路徑：規則評估、傳送、路由。再加上從外部探測使用者入口的黑箱檢查，涵蓋監控正常但服務對外不可達的情況。外部服務與它的通知管道，不能跟叢集共用網路、雲端帳號或 SSO。
+
+#### 深入解析
+
+它仍有盲點，要能主動說出來：
+
+- 只證明 Watchdog 這條路由有效。`severity=page` 的路由設定錯了，它不會發現。所以要定期用合成告警測試真正的 page 路徑。
+- 只證明規則引擎在跑，不證明資料是新的。需要另外監控重要 job 的 target 數與 remote write 落後。
+- 通知管道本身失效，例如電話號碼過期或輪值表有空窗，要靠每週的測試通知。
+
+設計原則是：**對「缺席」告警的系統，必須在另一個故障域**。
+
+#### 實務範例
+
+```yaml
+- alert: Watchdog
+  expr: vector(1)
+  labels: { severity: none }
+```
+
+Alertmanager 對這個告警使用獨立路由，`repeat_interval` 要短於外部服務的逾時，例如 1 分鐘對 5 分鐘。
+
+#### 取捨與限制
+
+外部服務若逾時設太短，會因為網路抖動誤報，久了大家就忽略它。五分鐘內容許漏掉兩三次，是合理的起點。
+
+</Q>
+
+<Q
+  id="OBS-05"
+  parent="OBS-04"
+  level="4"
+  bloom="Evaluate"
+  needs="PROM-01、OBS-04"
+  goal="依查詢用途決定 log 的索引、分層與取樣"
+  q="Logs 每天 20 TB，占可觀測性成本的 70%。你會怎麼處理？為什麼不乾脆只留 error log？"
+  en="Logs are 20 TB/day and 70% of your observability bill. What do you do, and why not just keep error logs?"
+  hint="出事時，單獨一行 error 夠用嗎？你通常還想知道什麼？"
+  right="OBS-06｜你用分層取代一刀切。Traces 也有相同的取樣難題。"
+  partial="OBS-06｜你有做法，但要能說明丟掉的東西會在什麼情境後悔。接著看 traces。"
+  wrong="只留 error 會失去錯誤發生**之前**的脈絡，也無法回答「成功的請求長什麼樣子」。有沒有更細的分法？"
+  unknown="把 logs 分成：排查用、稽核用、統計用。三種需要一樣的保留時間嗎？"
+>
+
+#### 面試回答
+
+先看是誰產生的，通常前幾個服務就占一大半，而且多是 debug 或 health check log。接著依用途分：能變成數字的，改成 metrics；稽核 log 完整保留，但放便宜的物件儲存；排查用的保留短期可搜尋。大量成功請求可以取樣，錯誤與慢請求全留。只留 error 不行，因為 error 那一行常常只是結果，前面的脈絡才有原因，而且沒有成功樣本就無法比較。
+
+#### 深入解析
+
+不同後端的成本結構不同，對策也不同：
+
+| 類型                         | 主要成本              | 省錢方式                           |
+| ---------------------------- | --------------------- | ---------------------------------- |
+| 全文索引（Elasticsearch 類） | 索引的 CPU 與儲存     | 減少索引欄位、縮短熱資料時間       |
+| 只索引 label（Loki）         | 查詢時掃描、stream 數 | 低 cardinality label、縮小時間範圍 |
+
+在 Loki，`user_id`、`trace_id`、Pod 名稱不該當索引 label，應放 structured metadata。官方說明，高 cardinality 會造成龐大索引與大量小 chunk。
+
+取樣要**以請求為單位**，不是以行為單位。依 `trace_id` 雜湊決定，才能讓同一個請求的所有 log 一起留下或一起丟掉。每行獨立抽 10%，得到的是無法拼湊的碎片。
+
+#### 實務範例
+
+容易忽略的第二層問題：應用程式故障時，log 量往往暴增十倍，剛好在最需要的時候塞爆 pipeline。所以要有每個服務的速率上限，並確認 log agent 背壓時**不會阻塞應用程式**。
+
+#### 取捨與限制
+
+先跟法務與資安確認保留要求，再談刪減。這是少數「技術上可以，但不該自己決定」的事。
+
+</Q>
+
+<Q
+  id="OBS-06"
+  parent="OBS-05"
+  level="5"
+  bloom="Evaluate"
+  needs="OBS-05"
+  goal="理解 tail sampling 的狀態需求與擴充限制"
+  q="你想保留所有出錯和慢的 traces，於是部署 5 個 OpenTelemetry Collector 做 tail sampling，放在 load balancer 後面。結果 traces 常常缺一半。為什麼？怎麼修？"
+  en="To keep all slow and failed traces you run five OTel Collectors with tail sampling behind a load balancer. Traces come out with half the spans missing. Why, and how do you fix it?"
+  hint="做決定的 Collector 需要看到什麼？同一條 trace 的 spans 都到同一台了嗎？"
+  right="CI-01｜可觀測性完成。接著看變更從哪裡來：CI 平台。"
+  partial="CI-01｜你知道要讓同一條 trace 到同一台，請補上擴縮時的影響。然後進入交付章節。"
+  wrong="加大 Collector 的記憶體沒有用。想想每台獨立做決定時，A 決定保留、B 決定丟棄，會發生什麼？"
+  unknown="PROM-05｜回想雜湊分片：資料被分散後，需要全貌的計算會怎樣？"
+>
+
+#### 面試回答
+
+Tail sampling 要看完整條 trace 才能決定，但 load balancer 把同一條 trace 的 spans 分散到五台，每台只看到片段，各自做出不同決定。修法是兩層架構：第一層用 load-balancing exporter 依 trace ID 做一致性雜湊，把同一條 trace 送到同一台；第二層才做 tail sampling。代價是第二層變成有狀態，擴縮時會有一小段時間分配改變、造成不完整的 traces。
+
+#### 深入解析
+
+|                  | Head sampling | Tail sampling             |
+| ---------------- | ------------- | ------------------------- |
+| 決定時間         | trace 開始時  | 全部或大部分 spans 到齊後 |
+| 能否保證留下錯誤 | 不能          | 能                        |
+| 狀態             | 無            | 要在記憶體暫存 spans      |
+| 擴充             | 容易          | 要依 trace ID 路由        |
+
+記憶體估算：`每秒 spans × 決策等待秒數 × 平均 span 大小`。每秒 10 萬 spans、等 30 秒、每個 1 KB，約 3 GB，還不含額外開銷。等待時間短於最慢的 trace，慢 trace 就會在到齊前被判斷，而那正是你想留的。
+
+常見的實務組合：先用 head sampling 降低總量，再用 tail sampling 挑選。但被 head 丟掉的錯誤就永遠找不回來，所以要清楚告訴使用者：「所有錯誤」指的是進入第二層的部分。
+
+#### 常見誤解
+
+用取樣後的 traces 計算錯誤率：樣本偏向錯誤，數字會嚴重高估。RED 指標必須在**取樣之前**產生。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                               | 為什麼錯                 | 面試官會追問               |
+| ---------------------------------- | ------------------------ | -------------------------- |
+| 告警越多越安全                     | 疲勞會讓人忽略真正的問題 | 你怎麼決定刪掉一條告警？   |
+| Alertmanager 是無狀態服務，可放 LB | 告警不會在成員間複製     | 那重複通知怎麼處理？       |
+| Watchdog 正常代表告警正常          | 只驗證它自己的路由       | 如何測試真正的 page 路徑？ |
+| trace 取樣後仍可算錯誤率           | 樣本有偏差               | 該在哪一步產生指標？       |
+
+## 故障情境
+
+**情境（模擬）**：客戶在 14:05 回報結帳失敗，但 page 到 14:31 才響。
+
+```text
+14:02  錯誤率由 0.05% 升到 0.9%（SLO 99.9%）
+14:31  6h burn-rate 告警觸發
+1h burn-rate 告警                     從未觸發（門檻 1.44%）
+受影響的使用者                         全部是某個大客戶，佔流量 0.9%
+```
+
+**推理**：0.9% 的錯誤率低於 1.44% 的快速門檻，所以由較慢的規則抓到，**系統照設計運作**。真正的問題是整體 SLI 掩蓋了單一客戶 100% 失敗。
+
+**改善選項與代價**：對重要客戶另設 SLI 是直接的方法，但如果把所有 `customer_id` 加進 metrics，會造成 cardinality 爆炸（PROM-01）。折衷是只為少數重點客戶建立 allowlist，或從 logs 計算「有多少客戶的錯誤率超過 50%」這種低 cardinality 的彙總指標。
+
+## 熟練度評估
+
+| Level | 你能做到                                                                       |
+| ----- | ------------------------------------------------------------------------------ |
+| 2     | 分辨 grouping、inhibition、silence                                             |
+| 3     | 推導 burn-rate 門檻並寫出規則（OBS-01）                                        |
+| 4     | 說明 Alertmanager 的去重與失敗模式（OBS-03），設計 dead man's switch（OBS-04） |
+| 5     | 權衡 logs、traces 的取樣與成本（OBS-05、OBS-06），並看出整體 SLI 的盲點        |
+
+**Hands-on 驗證**：用 `promtool test rules` 為 burn-rate 告警寫單元測試，至少涵蓋快速消耗、慢速消耗、短暫尖峰、資料消失四種輸入。再手動停掉測試環境的 Alertmanager，確認外部服務在五分鐘內通知你。
+
+## 複習題
+
+<R
+  id="OBS-51"
+  from="OBS-01"
+  q="SLO 改成 7 天 99.5%。「1 小時用掉 2% 預算」的 burn rate 與錯誤率門檻是多少？"
+>
+
+7 天是 168 小時，burn rate 為 `0.02 × 168 / 1 = 3.36`。允許錯誤率是 0.5%，門檻為 `3.36 × 0.5% = 1.68%`。重點是 14.4 不是常數，它取決於 SLO 的視窗長度。
+
+</R>
+
+<R
+  id="OBS-52"
+  from="OBS-04"
+  q="公司的備份系統每天寄出「備份成功」信。後來信停了三個月沒人發現。用 dead man's switch 的觀念重新設計。"
+>
+
+不要依賴人注意到「沒有信」。每次成功後呼叫外部的 heartbeat 端點，超過 26 小時沒收到就告警。並且要驗證結果而非只有執行：定期自動還原並檢查資料，成功後才送 heartbeat。
+
+</R>
+
+<R
+  id="OBS-53"
+  from="OBS-06"
+  q="串流處理要計算每個使用者 session 的長度，但事件經由一般的 round-robin 分給 10 個 worker。會有什麼問題？和 tail sampling 的共同點是什麼？"
+>
+
+同一 session 的事件分散到不同 worker，沒有任何一個看到全貌，結果錯誤。共同點是**計算需要完整的一組資料**，所以要先依 key（session ID、trace ID）分區，並保存狀態。代價相同：熱點 key、擴縮時重新分配，以及需要決定等多久。
+
+</R>
+
+## 參考資料
+
+- [Google SRE Workbook：Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/)
+- [Alertmanager High Availability](https://prometheus.io/docs/alerting/latest/high_availability/)、[Alertmanager 概念](https://prometheus.io/docs/alerting/latest/alertmanager/)、[規則單元測試](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)
+- [Loki cardinality](https://grafana.com/docs/loki/latest/get-started/labels/cardinality/)、[OpenTelemetry sampling](https://opentelemetry.io/docs/concepts/sampling/)、[擴充 Collector](https://opentelemetry.io/docs/collector/scaling/)

@@ -1,0 +1,427 @@
+---
+title: 02 · Argo CD 大規模瓶頸
+description: Queue 堆積時如何分辨 repo-server、controller、API server 與 Git 的瓶頸，以及 sharding 的限制。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+「Argo CD 撐得住幾千個 App 嗎？」沒有單一答案，因為有**四種互相獨立的成長方向**：App 數量、每個叢集的物件數、commit 頻率、叢集數量。每一種先撞到的元件不同。這章練習從症狀推回瓶頸，再選對工具。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: 四種規模成長對應的瓶頸
+  accDescr: App 數量與 commit 頻率主要壓在 repo-server 與 Git；叢集物件數與事件率壓在 application-controller 的記憶體與 CPU；叢集數量壓在 controller，可用 sharding 分攤；大量 sync 壓在目標 API server。
+  apps["App 數量<br/>Commit 頻率 / monorepo"]:::ext --> repo["repo-server<br/>CPU、fork、磁碟"]:::cp
+  repo --> git["Git 供應商限流"]:::fail
+  repo --> sync["同時大量 sync"]:::cp
+  sync --> api["目標 API server"]:::fail
+  api ~~~ objs
+  objs["叢集數量<br/>單一叢集物件數與事件"]:::ext --> ctrl["controller<br/>記憶體、CPU"]:::cp
+  ctrl --> shard["sharding<br/>只能以叢集為單位"]:::node
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- ARGO-01 的 reconcile 流程、ARGO-02 的 cluster cache。
+- Queueing 基本觀念：到達率大於處理率時，queue 會無限成長，加大 queue 沒有用。
+
+## 問題樹
+
+<Tree chapter="02-argocd-scale" />
+
+## 問答
+
+<Q
+  id="SCALE-01"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-01、ARGO-04"
+  goal="能否用排除法定位瓶頸，而不是直接調參數"
+  q="你接手一個 3,000 個 App 的 Argo CD。開發者抱怨部署慢，reconcile queue 一直清不完。你前 15 分鐘看什麼？"
+  en="You inherit an Argo CD with 3,000 Applications. Deployments are slow and the reconcile queue never drains. What do you look at in the first 15 minutes?"
+  hint="一次 reconcile 的時間花在哪幾段？每一段都有自己的指標。"
+  right="SCALE-02｜假設證據指向 repo-server。我們往那裡挖。"
+  partial="SCALE-02｜你看了 queue，但 queue 只說明「慢」，沒說「哪裡慢」。先假設是 repo-server，看看它為什麼會慢。"
+  wrong="直接加 replicas 或 processors 等於猜測。先回答：如果瓶頸是 repo-server，把 controller 的 processors 加倍會發生什麼？"
+  unknown="ARGO-01｜先複習 reconcile 的五個步驟，每一步都是一個候選瓶頸。"
+>
+
+#### 面試回答
+
+我把一次 reconcile 拆成三段：產生 manifest、比對、寫入。先看 `workqueue_depth` 是 reconciliation 還是 operation 那個 queue 在堆。再看 repo-server 的 CPU、記憶體和等待中的請求；接著看 controller 的 CPU 與叢集事件率；最後看對目標 API server 的請求延遲與 client rate limiter。哪一段的資源飽和、而且上游正在等它，瓶頸就在那裡。確認後才動參數。
+
+#### 深入解析
+
+| 觀察                                                       | 最可能的位置                                  | 用來反證的證據                                  |
+| ---------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- |
+| reconciliation queue 深，repo-server CPU 滿                | manifest 產生                                 | repo-server 閒置就不是它                        |
+| reconciliation queue 深，repo-server 閒，controller CPU 滿 | 事件風暴或 diff 成本                          | `argocd_cluster_events_total` 平穩就不是事件    |
+| operation queue 深                                         | sync 本身慢                                   | `argocd_kubectl_exec_pending` 為 0 就不是 apply |
+| 兩邊 CPU 都閒，但很慢                                      | 在**等待**：Git、API server、rate limiter、鎖 | `argocd_kubectl_rate_limiter_duration_seconds`  |
+
+最後一列最常被忽略：**CPU 低不代表沒有瓶頸**，它可能卡在序列化的鎖或外部限流。
+
+#### 實務範例
+
+```promql
+# 哪一個 queue 在堆積
+max by (name) (workqueue_depth{namespace="argocd"})
+# Reconcile 的 p95
+histogram_quantile(0.95, sum by (le) (rate(argocd_app_reconcile_bucket[5m])))
+```
+
+#### 取捨與限制
+
+官方文件舉例 1,000 個 App 用 50 個 status processors、25 個 operation processors（預設是 20 與 10）。這是起點，不是公式：App 的複雜度與叢集大小差異很大。
+
+</Q>
+
+<Q
+  id="SCALE-02"
+  parent="SCALE-01"
+  level="4"
+  bloom="Analyze"
+  needs="SCALE-01"
+  goal="理解 manifest 快取的 key 與失效範圍"
+  q="公司把 800 個 App 放在同一個 monorepo。只改了一個 App 的一行設定，repo-server 卻滿載 20 分鐘。為什麼？"
+  en="800 apps live in one monorepo. A one-line change to a single app saturates the repo-server for 20 minutes. Why?"
+  hint="manifest 快取用什麼當 key？改一行之後，那個 key 對其他 799 個 App 還有效嗎？"
+  right="SCALE-03｜正確。那你要怎麼讓它只處理受影響的 App？又會引入什麼新風險？"
+  partial="SCALE-03｜你知道跟快取有關。關鍵是 commit SHA 屬於整個 repo，不屬於某個目錄。接著談解法。"
+  wrong="如果你認為原因是「clone 很慢」，請檢查：clone 會隨 App 數增加嗎？再想想快取。"
+  unknown="ARGO-01｜回到第 2 步：repo-server 產生 manifest 後，用什麼判斷下次可以重用？"
+>
+
+#### 面試回答
+
+因為 manifest 快取以 repo 的 commit SHA 為 key。任何 commit 都會產生新的 SHA，於是 800 個 App 的快取同時失效，全部要重新 render。改動一行，工作量卻是 800 份。如果 render 還會修改工作目錄，同一個 repo 在每個 repo-server 副本上只能一次跑一個，就更慢。
+
+#### 深入解析
+
+兩個效應相乘：
+
+1. **失效範圍**：Git 的 commit 是整個 repo 的快照，Argo CD 無法憑 SHA 判斷哪些目錄沒變。
+2. **並行限制**：每個 repo-server 對一個 repo 只維護一份 clone。若工具會寫入工作目錄，就必須序列化。官方文件指出，monorepo 有 50 個以上 App 時可能明顯變慢。
+
+哪些情況會被序列化？（v3.6 文件）
+
+- Kustomize App 使用 parameter overrides：**目前沒有解法**。
+- 舊式 custom plugin：可在目錄加 `.argocd-allow-concurrency`，或改用 sidecar plugin。
+- Helm：v3.0 起預設就會平行產生，過去的限制已不存在。
+
+所以面試時說「Helm monorepo 一定會被序列化」已經過時。
+
+#### 實務範例
+
+估算：800 個 App、每個 render 2 秒、4 個副本、完全序列化 → `800 × 2 / 4 = 400 秒`。若 commit 平均每 5 分鐘一個，到達率大於處理率，queue 永遠清不完。這也說明為什麼**白天壞、晚上好**。
+
+#### 常見誤解
+
+「加 repo-server 副本就好」：可以縮短時間，但工作量是 `App 數 × commit 數`，兩者都在成長時，加副本只是延後問題。
+
+</Q>
+
+<Q
+  id="SCALE-03"
+  parent="SCALE-02"
+  level="5"
+  bloom="Evaluate"
+  needs="SCALE-02"
+  goal="評估縮小失效範圍的方法與它的正確性風險"
+  q="你決定用 `manifest-generate-paths`。怎麼設定？如果某個團隊設錯了，會看到什麼症狀？"
+  en="You decide to use manifest-generate-paths. How do you set it, and what does a misconfiguration look like?"
+  hint="這個 annotation 是在告訴 Argo CD：「只有這些路徑變了，才跟我有關」。如果這句話不是事實呢？"
+  right="SCALE-05｜repo-server 解決了。接著瓶頸會移到哪裡？"
+  partial="SCALE-05｜你會設定，但要主動說出漏列共用目錄的風險。接著看下游。"
+  wrong="想想 App 依賴的檔案不只在自己的目錄裡，例如 `../shared/base`。漏掉它會怎樣？"
+  unknown="SCALE-02｜先確定你能說明為什麼改一行會讓 800 個 App 失效。"
+>
+
+#### 面試回答
+
+在每個 Application 加 annotation，列出 render 會用到的所有路徑，例如 `.;../shared`。Argo CD 比較新舊 commit，沒有檔案符合就沿用舊快取。風險是漏列：改了共用 base，但 App 沒列到它，就不會更新，而且**畫面仍顯示 Synced**。這是沉默的錯誤，比變慢更危險，所以要由工具從 kustomization 或 chart 依賴自動產生，不要靠人填。
+
+#### 深入解析
+
+- 相對路徑以 App 的 `path` 為基準，`/` 開頭是 repo 根目錄，用分號分隔，也支援 glob。
+- v2.11 起不需要 webhook 也有效；只靠輪詢同樣會比較。
+- 使用外部 Helm values 檔（來自另一個 repo）的 App，不會因此受益。
+- 用 `argocd_webhook_store_cache_attempts_total{successful="true"}` 相對 webhook 總數的比例，衡量效果。
+
+這是效能與正確性的取捨：原本「任何 commit 都重算」是保守但永遠正確；你現在用一個**人工宣告的依賴清單**換取效能，清單錯了就不正確。Bazel、Turborepo 的 affected 判斷、Terraform 只跑變更目錄，都是同一類問題。
+
+其他選項：
+
+| 做法                                                          | 優點                                | 代價                       |
+| ------------------------------------------------------------- | ----------------------------------- | -------------------------- |
+| 拆 repo                                                       | 失效範圍天然縮小                    | 跨 App 的原子變更變難      |
+| 用完整 ref（`refs/heads/main`）                               | 減少 ref 解析成本                   | 只對 ref 很多的 repo 有感  |
+| 預先 render 成純 YAML（rendered manifests / Source Hydrator） | repo-server 幾乎不用算，diff 也好讀 | 多一個產生步驟與分支要管理 |
+
+#### 常見誤解
+
+「純 YAML 的大型 monorepo 也該讓 webhook 預熱快取」：不一定。App 上千時，替所有未受影響的 App 搬移快取，本身就會拖慢 webhook。文件建議這種情況在 repository Secret 設定 `webhookManifestCacheWarmDisabled: "true"`，關閉預熱。
+
+</Q>
+
+<Q
+  id="SCALE-04"
+  parent="SCALE-05"
+  level="4"
+  bloom="Evaluate"
+  needs="ARGO-02"
+  goal="知道 sharding 的單位是叢集，並由此推出單一大叢集的對策"
+  q="controller 快 OOM 了，同事把副本從 1 加到 5，結果只有一個 Pod 很忙，其他四個閒著。為什麼？你會怎麼做？"
+  en="The controller is near OOM. A teammate scales it from 1 to 5 replicas, but one Pod does all the work. Why, and what now?"
+  hint="controller 的 sharding 是把什麼東西分給不同副本？App、資源，還是叢集？"
+  right="FLEET-01｜你提到拆成多個 Argo CD。那拆分的依據是什麼？進入多叢集章節。"
+  partial="SCALE-06｜知道不平均，但要說出「單位是叢集」。再看分散之後的副作用。"
+  wrong="如果是 Deployment 的無狀態服務，加副本會平均分流。但 controller 持有某個叢集的完整快取，能不能把一個叢集切成兩半？"
+  unknown="ARGO-02｜先複習 cluster cache 是什麼，再想它能不能被切開。"
+>
+
+#### 面試回答
+
+controller 的 sharding 以**叢集**為單位，一個叢集只會屬於一個 shard。如果只有一個大叢集，或某個叢集特別大，加副本沒有用。我會先確認副本數和 `ARGOCD_CONTROLLER_REPLICAS` 一致，再看叢集分布。若是單一大叢集，就減少快取內容、忽略無意義事件、垂直擴充；還不夠才拆成多個 Argo CD 實例，各管一部分 namespace 或資源。
+
+#### 深入解析
+
+為什麼不能切開一個叢集？資源樹靠 ownerReference 關聯，且 watch 是以 kind 為單位。兩個副本都要看到同一叢集的大部分資料，記憶體省不了多少，反而讓 API server 承受兩份 watch。
+
+分布不均還有兩個原因：
+
+- 預設的 `legacy` 演算法依 cluster UID 雜湊，**本來就不均勻**。
+- 各叢集大小差很多，即使數量平均，負載也不平均。
+
+| 方法                           | 適用             | 注意（v3.6 文件）                    |
+| ------------------------------ | ---------------- | ------------------------------------ |
+| 在 cluster Secret 指定 `shard` | 少數大叢集要獨占 | 要自己維護                           |
+| `round-robin`                  | 叢集大小相近     | 實驗性；移除 rank 0 的叢集會全部重排 |
+| `consistent-hashing`           | 叢集常增減       | 實驗性；重排較少                     |
+
+重排的代價是：新的 shard 要重新 list 整個叢集建立快取，會同時衝擊 controller 記憶體與目標 API server。
+
+#### 取捨與限制
+
+拆成多個 Argo CD 的好處是故障隔離；代價是多套升級、RBAC、UI。兩個實例管同一叢集時，必須用不同的 `installationID` 或追蹤方式，並確保資源不重疊，否則會互相 prune。
+
+</Q>
+
+<Q
+  id="SCALE-05"
+  parent="SCALE-03"
+  level="4"
+  bloom="Analyze"
+  needs="SCALE-03"
+  goal="理解瓶頸會移動，且加速上游可能傷害下游"
+  q="你把 repo-server 擴充、processors 調高十倍，部署變快了。但隔天叢集裡其他 controller 開始逾時，kubectl 也變慢。發生什麼事？"
+  en="You scaled the repo-server and raised processors tenfold; deployments got faster. The next day other controllers in the cluster time out. What happened?"
+  hint="你移除了一個瓶頸。原本被它擋住的流量現在去了哪裡？"
+  right="SCALE-04｜很好。現在 API server 穩定了，但 controller 的記憶體開始逼近上限。"
+  partial="SCALE-04｜你知道是 API server 受壓。記得說明 APF 如何隔離。接著看記憶體問題。"
+  wrong="檢查時間順序：變更之後才發生，而且受害的是「共用同一個 API server」的元件。共同點是什麼？"
+  unknown="想像高速公路收費站從 2 個增加到 20 個，但出口仍然只有一條車道。車會塞在哪？想好後再答。"
+>
+
+#### 面試回答
+
+原本 repo-server 慢，剛好限制了打到 API server 的速率。移除後，大量 sync、server-side diff 和 hook 同時湧向目標叢集，擠壓了其他 client。我會先調回 processors 止血，再用 API server 的 APF 指標確認是哪個 flow 被排隊。長期做法是限制同時 sync 數、替 Argo CD 設定獨立的 APF FlowSchema，並分散大量 App 的同步時間。
+
+#### 深入解析
+
+相關的節流點：
+
+- `controller.k8s.client.qps` / `burst`（預設 50 / 100）：client 端限流，保護 API server。
+- `controller.kubectl.parallelism.limit`（預設 20）：同時執行的 kubectl 數。
+- `timeout.reconciliation.jitter`（預設 60s）與 `webhook.refresh.jitter`：把同時發生的 refresh 攤開。
+
+看似矛盾但重要：**限流參數是保護機制，不是效能缺陷**。看到 `argocd_kubectl_rate_limiter_duration_seconds` 高就把 QPS 拉到 1000，是把問題推給所有人共用的 API server。
+
+APF 讓 Argo CD 的大量請求在自己的佇列裡等，而不是佔用系統元件的額度。這樣最壞的情況是「部署慢」，不是「叢集不穩」。
+
+#### 實務範例
+
+```promql
+# 哪個 flow schema 的請求被拒絕
+sum by (flow_schema, reason) (rate(apiserver_flowcontrol_rejected_requests_total[5m]))
+```
+
+#### 取捨與限制
+
+這也是漸進調整的理由：一次只動一個參數、同時觀察上游與下游指標，才知道瓶頸移到哪裡。
+
+</Q>
+
+<Q
+  id="SCALE-06"
+  parent="SCALE-04"
+  level="4"
+  bloom="Evaluate"
+  needs="SCALE-04"
+  goal="能否設計可驗證的容量測試，而不是引用網路數字"
+  q="老闆問：「我們的 Argo CD 能撐到 10,000 個 App 嗎？」網路上有人說可以。你怎麼回答？"
+  en="Your manager asks whether your Argo CD can handle 10,000 apps. A blog says yes. How do you answer?"
+  hint="別人的 10,000 個 App 跟你的 10,000 個 App，差別可能在哪裡？"
+  right="SCALE-07｜你有容量模型了。最後考一個平常不會發生的狀態。"
+  partial="SCALE-07｜方向正確，記得定義成功標準（SLO），不只是「沒有掛」。"
+  wrong="「可以，因為 AWS 測過」不夠。那個測試的 App 有多少資源、多常 commit？跟你一樣嗎？"
+  unknown="SCALE-01｜先列出四種成長方向，再想測試要控制哪些變數。"
+>
+
+#### 面試回答
+
+我不會直接引用別人的數字，而是先定義成功：例如 commit 到 sync 開始的 p95 小於 3 分鐘。接著量出我們的 App 特性：平均資源數、render 時間、commit 頻率、叢集大小。然後用合成 App 在測試環境以 2 倍、3 倍遞增，找出最先飽和的元件與轉折點。最後回答「在目前配置下能到多少，先壞的是什麼，擴充要花多少」。
+
+#### 深入解析
+
+AWS 與社群的公開測試部署了 10,000 個 App，分布在 1、10、97 個叢集，用來觀察 QPS、processors 與 sharding 的影響。它告訴我們**哪些參數有影響**，但不能當成你的上限，因為測試 App 通常很小、不真的執行大量 Pod、commit 樣式也是人造的。
+
+粗略模型：
+
+`repo-server 需求 ≈ App 數 × 失效率 × 平均 render 秒數 ÷ 可用並行度`
+
+只要其中一項的估計錯了（例如忽略 monorepo 的失效率），結論就會差十倍。
+
+#### 實務範例
+
+測試時要包含**最壞時刻**，不只是穩態：Redis 清空、所有 controller 重啟、一個影響全部 App 的 commit。這三種才是 production 真正會出事的時候。
+
+#### 取捨與限制
+
+合成測試驗證不了真實叢集的事件率。可以用「影子」Argo CD 以唯讀方式（關閉 auto-sync）接真實叢集，量快取記憶體與 reconcile 時間。
+
+</Q>
+
+<Q
+  id="SCALE-07"
+  parent="SCALE-06"
+  level="5"
+  bloom="Analyze/Create"
+  needs="SCALE-02、SCALE-05"
+  goal="辨認冷啟動的正回饋迴圈，設計安全的復原順序"
+  q="維護時 Redis 和 controller 同時重啟。平常 5 分鐘能恢復，這次一小時了 queue 還在變長。為什麼它自己好不了？你怎麼救？"
+  en="Redis and the controller restarted together. Recovery normally takes minutes, but after an hour the queue is still growing. Why doesn't it heal itself, and how do you recover?"
+  hint="逾時的工作會怎樣？它消耗的資源拿得回來嗎？"
+  right="FLEET-01｜你掌握了 metastable failure。接著談怎麼用拆分降低這種事故的影響範圍。"
+  partial="FLEET-01｜你提到冷快取。關鍵是「逾時後重做」使負載維持在高點。帶著這個想法看架構拆分。"
+  wrong="如果只是「比較久」，queue 應該慢慢變短。它在變長，代表到達率仍高於完成率。是什麼在製造新的工作？"
+  unknown="SCALE-02｜先想：平常有多少 App 是靠快取命中而不必 render？快取消失後呢？"
+>
+
+#### 面試回答
+
+這是 metastable failure。快取全空，所有 App 同時要 render，每個請求都變慢並超過逾時；逾時的結果沒有寫入快取，於是又重試，負載維持在高點。救法是降低到達率，而不是只等：先把 status processors 調低，讓每個 render 能在逾時前完成並寫入快取，暫時拉長輪詢間隔、擴充 repo-server，等快取暖起來再恢復。
+
+#### 深入解析
+
+迴圈是：`冷快取 → render 變慢 → 逾時 → 沒寫入快取 → 重試 → 更慢`。關鍵特徵是**觸發原因（重啟）已經消失，系統仍停在壞的狀態**。
+
+相關的逾時有兩層：repo-server 執行工具的 90 秒（`ARGOCD_EXEC_TIMEOUT`），以及 controller 等待 repo-server 的 `--repo-server-timeout-seconds`。錯誤訊息通常是 `Context deadline exceeded`。
+
+直覺反應「把逾時加長」有時真的有效，因為能讓工作完成；「把並行加高」通常更糟，因為每個工作分到的 CPU 更少，更容易逾時。
+
+復原順序：
+
+1. 降低並行與輪詢頻率，讓完成率大於到達率。
+2. 擴充 repo-server，並設定 `reposerver.parallelism.limit` 防止 OOM。
+3. 觀察快取命中恢復、queue 開始下降。
+4. 逐步恢復參數。
+
+#### 實務範例
+
+預防：Redis 用 HA、不要在同一個維護時段重啟 Redis 和所有副本、保留 jitter、定期演練冷啟動並記錄所需時間。
+
+#### 取捨與限制
+
+平常效率越依賴快取，冷啟動就越危險。容量若只按「快取命中率 99%」規劃，就等於假設快取永遠不會消失。CDN、資料庫 buffer pool、DNS cache 都有相同問題。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                               | 為什麼錯                                        | 面試官會追問               |
+| ---------------------------------- | ----------------------------------------------- | -------------------------- |
+| 加 controller 副本就能分攤單一叢集 | shard 的單位是叢集                              | 那單一大叢集怎麼辦？       |
+| processors 越高越快                | 瓶頸不在 controller 時，只會讓下游更擠          | 你怎麼知道瓶頸在哪？       |
+| 把輪詢改成很長就省資源             | 沒有 webhook 時會變慢；事件觸發的負載也不受影響 | webhook 掉了多久才會發現？ |
+| CPU 很低所以沒有瓶頸               | 可能在等鎖、限流或網路                          | 用什麼指標證明在等？       |
+
+## 故障情境
+
+**情境（模擬）**：某叢集的 App 全部顯示 `Unknown`，其他叢集正常。
+
+```text
+controller log: failed to sync cluster: ... The provided continue parameter
+                is too old to display a consistent list result
+argocd_cluster_api_resource_objects{server="big"}  （重啟前）410000
+該叢集 API server p99 LIST                          28s
+etcd compaction interval                           5m
+```
+
+**推理**：controller 重啟後要分頁 LIST 所有資源。資源太多，處理一頁的時間讓後面的 continue token 超過 etcd compaction 期限而失效，LIST 失敗後又從頭來，永遠無法完成首次同步。
+
+**需要交叉驗證**：是 controller 處理太慢，還是 API server 回應太慢？p99 LIST 28 秒暗示兩者都有份。處置方向：
+
+- 調高 `controller.cluster.cache.list.page.buffer.size`，預先抓取後面的頁（用記憶體換時間）。
+- 排除不需要的 kind，直接減少資料量。
+- 如果是 API server 本身慢，上面兩項只能緩解，還要查 etcd 與其他大量 LIST 的 client。
+
+## 熟練度評估
+
+| Level | 你能做到                                                                           |
+| ----- | ---------------------------------------------------------------------------------- |
+| 2     | 解釋 monorepo 改一行為何影響全部 App（SCALE-02）                                   |
+| 3     | 設定 processors、`manifest-generate-paths`、resource exclusion，並說出各自解決什麼 |
+| 4     | 用指標證明瓶頸位置，並預測調整後瓶頸移到哪裡（SCALE-01、SCALE-05）                 |
+| 5     | 設計容量測試與冷啟動復原程序（SCALE-06、SCALE-07）                                 |
+
+**Hands-on 驗證**：用 ApplicationSet 從一個測試 repo 產生 200 個小 App，記錄 commit 一行前後的 `argocd_app_reconcile` 與 repo-server CPU。加上 `manifest-generate-paths` 後重測，並**故意漏列共用目錄**，親眼看到「顯示 Synced 但沒更新」。
+
+## 複習題
+
+<R
+  id="SCALE-51"
+  from="SCALE-02"
+  q="CI 系統用「整個 repo 的 commit SHA」當 build cache key。團隊說 cache 幾乎沒命中。你怎麼解釋與修正？"
+>
+
+跟 Argo CD 的 monorepo 問題相同：SHA 代表整個 repo，任何改動都會讓所有快取失效。key 應該由**實際輸入**計算，例如 lockfile 與相關目錄的雜湊。風險也相同：漏掉一個輸入（像是編譯器版本），就會重用錯誤的結果。
+
+</R>
+
+<R
+  id="SCALE-52"
+  from="SCALE-07"
+  q="一個 API 服務重新部署後，本機快取全空，資料庫 CPU 100%，請求逾時，client 又重試。跟 Argo CD 冷啟動有什麼相同？第一步做什麼？"
+>
+
+都是 metastable failure：觸發事件結束了，重試使負載維持。第一步是降低進入的負載：限流或 load shedding，並讓 client 使用帶 jitter 的退避。讓一部分請求成功並填滿快取，再逐步放行。長期要分批部署，避免所有副本同時變冷。
+
+</R>
+
+<R
+  id="SCALE-53"
+  from="SCALE-04"
+  q="Kafka 某個 topic 只有一個 partition 特別忙，加 consumer 沒有用。跟 Argo CD sharding 有何共通點？"
+>
+
+兩者都有**不可再分割的分配單位**：Kafka 是 partition，Argo CD 是叢集。單位本身過熱時，加 worker 無效，只能讓單位變小（換 partition key、拆叢集或拆實例），或讓每個單位的工作變少。
+
+</R>
+
+## 參考資料
+
+- [High Availability 與擴充](https://argo-cd.readthedocs.io/en/stable/operator-manual/high_availability/)、[Metrics](https://argo-cd.readthedocs.io/en/stable/operator-manual/metrics/)
+- [AWS：Argo CD application controller 擴充測試](https://aws.amazon.com/blogs/opensource/argo-cd-application-controller-scalability-testing-on-amazon-eks/)
+- [Metastable Failures in Distributed Systems（HotOS 2021）](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf)
+- [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/)

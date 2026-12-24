@@ -1,0 +1,379 @@
+---
+title: 12 · Policy 與 admission webhook
+description: Admission webhook 如何讓整個叢集停擺、fail open 與 fail closed 的取捨、安全導入政策，以及政策引擎升級的陷阱。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+Admission 是唯一能在物件寫入前強制規則的地方，所以它**同時是最強的控制點與最危險的單點**。這章的主軸是：每加一個 webhook，就在 API server 的寫入路徑上加了一個依賴。版本以 Kubernetes v1.38 與 Kyverno v1.20 為準。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: 寫入請求經過的 admission 流程
+  accDescr: 請求經過驗證授權後，先執行 mutating admission，再做 schema 驗證與 validating admission，最後寫入 etcd。Webhook 需要呼叫叢集內的 Pod，CEL policy 則在 API server 內執行。
+  r["寫入請求"]:::ext --> a["驗證 / 授權"]:::cp
+  a --> m["Mutating<br/>admission"]:::cp
+  m --> v["Validating<br/>admission"]:::cp
+  v --> e[("etcd")]:::store
+  m -. "HTTPS" .-> w["webhook Pod<br/>可能停機"]:::fail
+  v -. "HTTPS" .-> w
+  c["CEL policy<br/>在 API server 內"]:::node --> v
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- Kubernetes API 請求的處理順序。
+- Deployment → ReplicaSet → Pod 的建立者是 controller，不是使用者。
+- FLEET-02：縱深防禦的層次。
+
+## 問題樹
+
+<Tree chapter="12-policy-admission" />
+
+## 問答
+
+<Q
+  id="POL-01"
+  level="3"
+  bloom="Understand/Evaluate"
+  goal="選擇強制點與工具，並理解 CEL policy 改變了什麼"
+  q="你想禁止 privileged Pod。可以放在 CI 檢查、Argo CD、admission webhook 或 ValidatingAdmissionPolicy。你會放哪裡？為什麼？"
+  en="You want to ban privileged Pods. You could check in CI, in Argo CD, in an admission webhook, or in ValidatingAdmissionPolicy. Where do you put it and why?"
+  hint="哪一個位置可以被繞過？哪一個會增加新的故障點？"
+  right="POL-02｜你優先選內建機制。那非用 webhook 不可時，它掛掉會怎樣？"
+  partial="POL-02｜位置選對了，請補上 webhook 與 CEL 的可用性差異。接著看故障。"
+  wrong="只放 CI 不夠：直接用 kubectl、operator 建立的 Pod、手動操作，都不經過 CI。"
+  unknown="CI-06｜先複習：pipeline 讓正確的事變容易，誰讓錯誤的事不可能？"
+>
+
+#### 面試回答
+
+強制點一定在 admission，因為所有寫入都會經過它；CI 也放同一套規則，但目的是提早回饋。工具上，禁止 privileged 這類只看物件本身的規則，我優先用內建的 Pod Security Admission 或 ValidatingAdmissionPolicy。CEL 在 API server 內執行，沒有網路呼叫，也沒有額外 Pod 會掛掉。需要查外部資料、驗證映像簽章、產生資源或提供報表時，才用 Kyverno 這類引擎。
+
+#### 深入解析
+
+|                  | 內建 CEL（VAP / MAP） | Webhook 引擎         |
+| ---------------- | --------------------- | -------------------- |
+| 執行位置         | API server 行程內     | 另外的 Pod           |
+| 新的故障點       | 幾乎沒有              | 有：網路、憑證、容量 |
+| 查外部資料       | 有限                  | 可以                 |
+| 背景掃描既有資源 | 無                    | 有                   |
+| 例外管理、報表   | 基本                  | 完整                 |
+
+成熟度（以官方文件為準）：ValidatingAdmissionPolicy 自 v1.30 stable；MutatingAdmissionPolicy 自 v1.36 stable。所以「簡單的 mutation 一定要自建 webhook」已不是事實。
+
+Kyverno 的 ValidatingPolicy 是 VAP 的超集，也能自動產生 VAP，把簡單規則交給 API server 執行。
+
+#### 常見誤解
+
+Admission 只檢查**寫入當下**。政策啟用前就存在的 Pod 不受影響，直到它們被重建。所以要有背景掃描，才知道現況。
+
+</Q>
+
+<Q
+  id="POL-02"
+  parent="POL-01"
+  level="5"
+  bloom="Analyze"
+  needs="POL-01"
+  goal="推導 webhook 死鎖，並給出安全的復原與預防"
+  q="所有節點同時重啟後，叢集起不來：幾乎所有 Pod 都無法建立，API server 錯誤是 `failed calling webhook ... context deadline exceeded`。為什麼會這樣？怎麼救？"
+  en="After all nodes restart at once the cluster won't come back: almost no Pods can be created and the API server logs 'failed calling webhook ... context deadline exceeded'. Why, and how do you recover?"
+  hint="建立 webhook 自己的 Pod，需要經過誰的同意？"
+  right="POL-03｜你解開了死鎖。那 failurePolicy 應該怎麼選？"
+  partial="POL-03｜你找到循環了。再說明救完之後怎麼避免。接著看 failurePolicy。"
+  wrong="重啟 API server 沒有用，因為設定存在 etcd。是哪個物件告訴 API server 要呼叫一個不存在的服務？"
+  unknown="畫一個迴圈：webhook Pod 要啟動 → 需要建立 Pod → 需要 ＿＿＿ 同意。"
+>
+
+#### 面試回答
+
+這是循環依賴。webhook 設定為攔截所有 Pod 建立，且失敗時拒絕；而 webhook 自己的 Pod 也需要重新建立，這個請求又要問 webhook，但它還沒啟動。救法是刪除那個資源類的 webhook configuration，它不會被 webhook 攔截，讓 Pod 先恢復；Kyverno 恢復後會自動重建設定。預防是用 namespaceSelector 排除 `kube-system` 和 webhook 自己的 namespace，跑至少三個分散的副本並設 PDB。
+
+#### 深入解析
+
+為什麼刪除 webhook configuration 一定可行？Kubernetes 刻意不對這些 admission 設定物件呼叫 webhook，正是為了避免這種死鎖。這也代表另一面：**有權限的人可以直接刪掉你的政策**，webhook 擋不住。v1.37 起，manifest-based admission control（beta，預設啟用）可以從 API server 的磁碟載入政策，補上這個缺口，但託管的 Kubernetes 不一定讓你設定。
+
+擴大影響的間接路徑：
+
+- `coredns` 或 CNI 的 Pod 也被攔截，叢集內網路起不來，webhook 就更不可能恢復。
+- 節點 Lease 也被攔截（規則寫成 `resources: ["*"]`）：Lease 更新逾時，健康的節點被標成 NotReady。
+- 私有叢集的防火牆沒開放控制平面到 webhook port，平時就全部逾時。
+
+#### 實務範例
+
+```bash
+kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations
+kubectl get validatingwebhookconfiguration X -o yaml > backup.yaml   # 先備份
+kubectl delete validatingwebhookconfiguration kyverno-resource-validating-webhook-cfg
+kubectl delete mutatingwebhookconfiguration kyverno-resource-mutating-webhook-cfg
+```
+
+#### 取捨與限制
+
+移除期間政策不生效，所以恢復後要對這段時間建立的資源做一次背景掃描。
+
+</Q>
+
+<Q
+  id="POL-03"
+  parent="POL-02"
+  level="4"
+  bloom="Evaluate"
+  needs="POL-02"
+  goal="逐條政策決定 fail open 或 fail closed，並計算逾時的影響"
+  q="資安要求所有 webhook 都設 `failurePolicy: Fail`，SRE 要求全部 `Ignore`。你怎麼裁決？"
+  en="Security demands failurePolicy: Fail on every webhook; SRE demands Ignore everywhere. How do you settle it?"
+  hint="這條規則被漏掉一次的後果，和叢集無法建立 Pod 一小時的後果，哪個比較嚴重？每條規則都一樣嗎？"
+  right="POL-04｜你用後果做判斷。接著看如何把新政策導入既有叢集。"
+  partial="POL-04｜方向正確，請補上 fail open 時的偵測手段。接著看導入。"
+  wrong="統一設定很簡單，但「必須有 cost-center label」和「禁止 privileged」的重要性一樣嗎？"
+  unknown="POL-02｜先回想 Fail 的最壞情況，再想 Ignore 的最壞情況。"
+>
+
+#### 面試回答
+
+不應該統一，要逐條依後果決定。漏掉一次就可能被入侵的，例如 privileged 或未驗證的映像，用 Fail，並盡量移到不會停機的 CEL。漏掉也能事後修正的，例如 label、最佳實務，用 Ignore 加背景掃描補救。mutating webhook 官方建議 fail open，再由 validating 檢查最終狀態。不論哪種，都要把 timeout 設短、範圍縮小，並監控拒絕率與失敗率。
+
+#### 深入解析
+
+| 政策             | failurePolicy                         | 補償控制                    |
+| ---------------- | ------------------------------------- | --------------------------- |
+| 禁止 privileged  | 用 CEL / Pod Security，不依賴 webhook | —                           |
+| 映像簽章驗證     | Fail，限 production namespace         | 高可用、快取驗證結果        |
+| 必要 label       | Ignore                                | 背景掃描開單                |
+| 自動注入 sidecar | 視功能；通常 Ignore 加驗證            | validating 檢查是否真的注入 |
+
+**逾時的影響**：預設 10 秒，可設 1 到 30 秒。mutating webhook 是**依序**執行，三個各逾時 10 秒，單一請求就延遲 30 秒。API server 對請求本身也有期限，於是即使設了 Ignore，也可能因為累積延遲而失敗。所以 **Ignore 並不代表 webhook 變慢就沒事**。
+
+`failurePolicy` 只處理呼叫失敗；webhook 正常回覆「拒絕」時，跟它無關。
+
+#### 實務範例
+
+```promql
+# 每個 webhook 的呼叫失敗（逾時、連線錯誤）
+sum by (name, error_type) (rate(apiserver_admission_webhook_rejection_count{error_type!="no_error"}[5m]))
+# fail open 的次數：Ignore 時真正漏掉檢查的量
+sum by (name) (rate(apiserver_admission_webhook_fail_open_count[5m]))
+```
+
+#### 取捨與限制
+
+攻擊者若能讓 webhook 過載，就能讓 Ignore 的政策失效。所以 `fail_open_count` 應該是資安也要收到的告警。
+
+</Q>
+
+<Q
+  id="POL-04"
+  parent="POL-03"
+  level="5"
+  bloom="Create"
+  needs="POL-03、FLEET-05"
+  goal="設計從觀察到強制的導入，並預見「平時沒事，重建時爆發」"
+  q="要在 80 個 production 叢集強制「容器必須以非 root 執行」。目前約 30% 的工作負載違規。設計導入計畫，並說明直接強制會在什麼時候爆發。"
+  en="Enforce 'containers must run as non-root' on 80 production clusters where about 30% of workloads violate it. Design the rollout, and explain when a hard cutover would blow up."
+  hint="開啟強制的那一刻，正在執行的 Pod 會被殺掉嗎？那麼什麼時候才會出事？"
+  right="POL-05｜計畫周全。最後看政策引擎本身的升級。"
+  partial="POL-05｜你有分階段，請補上「延遲爆發」的觀念。接著看引擎升級。"
+  wrong="「先強制，壞了再修」看似有效，因為當下不會壞。想想三週後半夜節點故障時。"
+  unknown="CI-06｜回想簽章的導入：先警告、看採用率、再強制。"
+>
+
+#### 面試回答
+
+直接強制當下不會有事，因為 admission 不影響執行中的 Pod。它會在**之後任何重建**時爆發：節點升級、自動擴容、可用區故障，違規的 Pod 就起不來，等於把事故埋在未來。計畫是：先以 Audit 模式取得清單與擁有者；再對**新工作負載**強制，避免繼續增加；給團隊修正範本與期限；然後依 ring 逐叢集切換，每次切換後主動滾動重啟，讓問題在上班時間出現。
+
+#### 深入解析
+
+階段與進入下一階段的條件：
+
+| 階段   | 動作                             | 進入條件                    |
+| ------ | -------------------------------- | --------------------------- |
+| 1 觀察 | `Audit`，產生報告                | 清單有擁有者                |
+| 2 警告 | `Warn`，kubectl 與 CI 看得到訊息 | 團隊知道怎麼修              |
+| 3 凍結 | 既有的豁免，新的強制             | 豁免清單不再增加            |
+| 4 強制 | 依 ring 開啟 `Deny`              | 該叢集違規數為 0 或皆有豁免 |
+| 5 收斂 | 移除到期的豁免                   | —                           |
+
+有一個隱藏的使用者體驗問題：使用者建立的是 Deployment，被拒絕的卻是 ReplicaSet controller 建立的 **Pod**。Deployment 顯示建立成功，但沒有 Pod，錯誤只出現在 ReplicaSet 的 events。所以政策應該也檢查 Deployment 等上層資源，讓使用者立刻看到錯誤。
+
+非 root 特有的技術問題：映像沒有指定數字 UID 時，`runAsNonRoot: true` 無法判斷，容器會啟動失敗；綁定 80 port、寫入 root 擁有的 volume 也會失敗。
+
+#### 取捨與限制
+
+豁免要精確到工作負載與容器，並設到期日。直接豁免整個 namespace 最方便，也最容易變成永久漏洞。
+
+</Q>
+
+<Q
+  id="POL-05"
+  parent="POL-04"
+  level="4"
+  bloom="Analyze"
+  needs="POL-04、SEC-05"
+  goal="辨識「安全控制靜默失效」，並設計負向測試"
+  q="你把 Kyverno 從 v1.19 升到 v1.20，所有 Pod 都正常，沒有錯誤，部署也沒有失敗。一個月後稽核發現，privileged Pod 可以隨意建立。為什麼沒有任何告警？"
+  en="You upgraded Kyverno from v1.19 to v1.20. Everything is healthy and no deployment fails. A month later an audit finds privileged Pods can be created freely. Why did nothing alert?"
+  hint="安全控制失效時，使用者會覺得變差，還是變順利？"
+  right="POL-06｜你知道要測試「應該失敗的事」。最後看 mutation 的陷阱。"
+  partial="POL-06｜你知道 API 被淘汰，請說明如何自動發現這類失效。接著看 mutation。"
+  wrong="Pod 全部健康不是好消息的證明。政策引擎活著，跟政策有在執行，是同一件事嗎？"
+  unknown="OBS-04｜回想：怎麼偵測「應該發生卻沒發生」的事？"
+>
+
+#### 面試回答
+
+Kyverno v1.20 不再執行舊的 `ClusterPolicy` 與 `Policy`，這些物件還在、可以讀取，但不會強制。安全控制失效是**靜默**的：沒有人會抱怨部署變容易了，所有健康指標反而更好。要靠負向測試發現：定期在每個叢集嘗試建立一個違規 Pod，**預期被拒絕**，成功了就告警。升級前也要先檢查有沒有舊類型，並遷移到 `policies.kyverno.io` 的新類型。
+
+#### 深入解析
+
+官方升級文件指出：Helm chart 偵測到舊政策時會**擋下升級**，除非明確設定 `upgrade.acknowledgeLegacyPoliciesNotEnforced=true`。用原始 YAML 安裝則不會擋，只會把舊政策標成 NotReady 並發出警告。所以實際的根因很可能是：有人用 YAML 升級，或為了讓 pipeline 通過而設定了那個參數，沒有理解它的意義。
+
+面試時也可以指出：許多教學與題庫仍以 `ClusterPolicy` 為例，在 v1.20 之後已過時。
+
+負向測試的設計：
+
+- 用 `kubectl apply --dry-run=server`，會執行 admission，但不真的建立。
+- 每條關鍵政策至少一個「應拒絕」與一個「應允許」案例；後者防止政策過嚴。
+- 測試必須在**每個叢集**執行，因為設定可能不一致。
+
+#### 實務範例
+
+```bash
+if kubectl apply --dry-run=server -f privileged-pod.yaml; then
+  echo "政策沒有生效" >&2; exit 1
+fi
+```
+
+小心這個腳本的缺陷：權限不足或網路錯誤也會讓指令失敗，被誤判為「政策有效」。應檢查錯誤訊息是否真的來自該政策。
+
+#### 取捨與限制
+
+同樣的靜默失效也會出現在備份、防火牆規則、弱點掃描、告警。通則是：**對每個安全控制，都要能證明它剛剛擋下過一次**。
+
+</Q>
+
+<Q
+  id="POL-06"
+  parent="POL-05"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-05、POL-03"
+  goal="理解 mutation 的冪等性、順序與 GitOps 的衝突"
+  q="平台團隊用 mutating policy 自動替所有 Pod 補上 resource requests。上線後，Argo CD 出現一堆 OutOfSync，部分團隊的 sidecar 也拿到奇怪的設定。你會怎麼診斷？這個設計本身好嗎？"
+  en="The platform team auto-injects resource requests with a mutating policy. Argo CD now shows many apps OutOfSync and some sidecars get odd settings. How do you diagnose it, and is the design itself sound?"
+  hint="Git 裡的物件和 API server 存下來的物件，現在還一樣嗎？有幾個 webhook 在改同一個 Pod？"
+  right="TF-01｜你看出 mutation 的隱藏成本。接著看另一種 desired state 系統：Terraform。"
+  partial="TF-01｜你診斷正確，再評估替代設計。接著看 Terraform。"
+  wrong="直接對全部 App 加 `ignoreDifferences` 會隱藏真正的 drift。先找出是哪個寫入者、改在哪一層物件。"
+  unknown="ARGO-05｜先複習兩個寫入者搶同一欄位的診斷方法。"
+>
+
+#### 面試回答
+
+先看 diff 在哪一層。如果只改 Pod，Argo CD 不會比較，因為 Pod 不在 Git；會 OutOfSync 表示政策也改了 Deployment。sidecar 的問題則可能是順序：注入 sidecar 的 webhook 在後面，或重新呼叫時又套了一次非冪等的修改。設計上我傾向改為驗證加範本：缺少 requests 就拒絕並告訴使用者怎麼補，讓 Git 仍是完整的事實。只有使用者不該關心的細節才用 mutation。
+
+#### 深入解析
+
+官方建議 mutating webhook 必須**冪等**，且不要依賴執行順序。`reinvocationPolicy: IfNeeded` 會在其他 webhook 修改後再次呼叫，所以「把值乘以 1.2」這種修改會套兩次；「若未設定則設為 X」則是安全的。
+
+| 做法                  | 優點            | 代價                           |
+| --------------------- | --------------- | ------------------------------ |
+| Mutate                | 使用者零負擔    | Git 與實際不一致；行為難以預測 |
+| Validate 並附修正說明 | 透明、可 review | 使用者要多做一步               |
+| 範本 / chart 預設值   | 在 Git 可見     | 只涵蓋使用範本的人             |
+| `LimitRange`          | 內建、簡單      | 每個 namespace 一種預設值      |
+
+自動補上的 request 還有實質風險：值太小會讓 Pod 在節點壓力下先被驅逐；值太大會浪費整個叢集的容量。平台猜的數字，團隊卻不知道它存在。
+
+#### 取捨與限制
+
+如果真的要 mutate，就在物件上加 annotation 註明「由哪條政策修改」，並搭配 server-side diff，讓 Argo CD 預測得到 mutation 的結果。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                      | 為什麼錯                                | 面試官會追問                      |
+| ------------------------- | --------------------------------------- | --------------------------------- |
+| `Ignore` 就不會影響可用性 | 逾時仍會累積延遲                        | 三個 webhook 各逾時 10 秒會怎樣？ |
+| 政策啟用後，叢集就合規了  | 既有 Pod 不受檢查                       | 何時才會出問題？                  |
+| 引擎 Pod 健康代表政策有效 | 舊類型政策可能已不執行                  | 你如何證明政策有效？              |
+| Webhook 能保護所有資源    | admission 設定物件本身不受 webhook 攔截 | 誰能刪掉你的政策？                |
+
+## 故障情境
+
+**情境（模擬）**：每天 10:00 左右，`kubectl apply` 延遲從 200ms 變成 9 秒，持續 15 分鐘。
+
+```text
+apiserver_admission_webhook_admission_duration_seconds p99
+  name=policy-engine      8.6s   （平時 40ms）
+  name=mesh-injector      35ms
+policy-engine Pod         CPU 正常，3 副本健康
+policy-engine 對外呼叫     registry 回應 429
+10:00                     多個團隊的每日部署
+```
+
+**推理**：延遲集中在一個 webhook，但它的 CPU 正常，代表在**等待**外部。registry 回 429，顯示簽章驗證時被限流，與部署尖峰時間吻合。
+
+**交叉驗證**：確認只有「使用新 digest 的 Pod」變慢（有快取的應該快）。**處置**：短期快取驗證結果、使用 pull-through cache；中期把不需要外部查詢的規則拆到 CEL，讓簡單規則不受拖累。**設計教訓**：同步寫入路徑上的外部依賴，會把它的限流變成你的 API server 延遲。
+
+## 熟練度評估
+
+| Level | 你能做到                                              |
+| ----- | ----------------------------------------------------- |
+| 2     | 說明 mutating、validating 與 CEL policy 的差別        |
+| 3     | 選擇 failurePolicy、timeout 與範圍（POL-03）          |
+| 4     | 解除 webhook 死鎖（POL-02），並發現靜默失效（POL-05） |
+| 5     | 為大量既有工作負載設計強制導入（POL-04）              |
+
+**Hands-on 驗證**：在 kind 叢集安裝政策引擎，設定 `Fail` 且**不排除**自己的 namespace，把它縮到 0 再擴回，重現死鎖並依步驟救回。接著寫一個負向測試 CronJob，刪除政策後，確認它會告警。
+
+## 複習題
+
+<R
+  id="POL-51"
+  from="POL-02"
+  q="公司的 SSO 系統登入時要查 LDAP，而 LDAP 伺服器的管理介面需要 SSO 登入。LDAP 掛掉時會怎樣？"
+>
+
+無法登入去修 LDAP，跟 webhook 死鎖相同。要有不經過該依賴的 break-glass 帳號，離線保管、使用時告警、定期測試。通則是：**復原某系統所需的路徑，不能依賴該系統本身**。
+
+</R>
+
+<R
+  id="POL-52"
+  from="POL-05"
+  q="防火牆規則遷移到新設備後，所有應用程式都正常。你怎麼確定遷移是正確的？"
+>
+
+「全部能通」只證明允許規則存在，不證明拒絕規則有效。要從各網段做負向測試，確認**不該通的真的不通**，並比較遷移前後的拒絕紀錄。拒絕數突然降為零，是警訊而不是好消息。
+
+</R>
+
+<R
+  id="POL-53"
+  from="POL-04"
+  q="你把資料庫的 `max_connections` 從 1000 改成 300，既有連線沒有中斷，一切正常。什麼時候會出事？"
+>
+
+在下次大量重新連線時：failover、應用程式滾動更新或重啟。這也是「變更當下不影響執行中的，重建時才爆發」。應在變更後，於可控時間主動觸發一次重新連線來驗證。
+
+</R>
+
+## 參考資料
+
+- [Admission webhook good practices](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/)、[Dynamic admission control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/)
+- [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/)、[MutatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/)、[Manifest-based admission control](https://kubernetes.io/docs/reference/access-authn-authz/manifest-admission-control/)
+- [Kyverno：升級說明](https://kyverno.io/docs/installation/upgrading/)、[ValidatingPolicy](https://kyverno.io/docs/policy-types/validating-policy/)、[疑難排解](https://kyverno.io/docs/guides/troubleshooting/)

@@ -1,0 +1,21 @@
+---
+/** Question tree of one chapter, built from the <Q parent="…"> links. */
+import { questions, hrefOf, inline, type Question } from '../lib/questions';
+
+interface Props {
+  chapter: string;
+}
+const own = questions.filter((q) => q.chapter === Astro.props.chapter);
+const ids = new Set(own.map((q) => q.id));
+const row = (q: Question): string => {
+  const children = own.filter((c) => c.parent === q.id);
+  const text = inline(q.q).replace(/<\/?a[^>]*>/g, '');
+  return `<li><a href="${hrefOf(q.id)}"><b>${q.id}</b> ${text}</a> <small>L${q.level} · ${q.bloom}</small>${
+    children.length ? `<ul>${children.map(row).join('')}</ul>` : ''
+  }</li>`;
+};
+const roots = own.filter((q) => !q.parent || !ids.has(q.parent));
+if (own.length === 0) throw new Error(`No questions in chapter ${Astro.props.chapter}`);
+---
+
+<ul class="q-tree not-content" set:html={roots.map(row).join('')} />

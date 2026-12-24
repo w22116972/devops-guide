@@ -1,0 +1,431 @@
+---
+title: 01 · Argo CD 架構與 reconcile
+description: Argo CD 如何比較 Git 與叢集、快取在哪裡、OutOfSync 從何而來，以及 sync 與 health 的差別。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+這章建立後面三章的基礎：一次 reconcile 到底做了哪些事、花了哪些資源。面試官問「Argo CD 很慢」或「一直 OutOfSync」時，答得出**哪個元件在做什麼**，才能往下推理。版本以 Argo CD v3.6 文件為準。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: Argo CD reconcile 的資料流
+  accDescr: application-controller 向 repo-server 取得由 Git 產生的 desired manifests，並從 watch 維護的 cluster cache 取得 live state，兩者比較後得到 sync status，再由 sync 寫入目標 API server。Redis 只存可重建的快取。
+  git[("Git / Helm / OCI")]:::ext --> repo["repo-server<br/>產生 manifest"]:::cp
+  repo --> ctrl["application-controller<br/>diff、health、sync"]:::cp
+  api["目標 API server"]:::node -. "watch" .-> ctrl
+  ctrl -->|"apply"| api
+  repo <--> redis[("Redis<br/>可拋棄快取")]:::store
+  ctrl <--> redis
+  ui["argocd-server<br/>UI / API / webhook"]:::cp --> redis
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+```
+
+核心關係是 **desired（Git 算出來的）對比 live（watch 來的）**。左半邊慢是 repo-server 的問題，右半邊慢是 controller 或 API server 的問題，兩邊的解法完全不同。
+
+## 先備知識
+
+- Kubernetes controller 的 list/watch、work queue 與 level-triggered reconcile。
+- `kubectl apply` 的三方合併，以及 server-side apply 的 field ownership。
+- Helm 或 Kustomize 如何產生 manifest。
+
+## 問題樹
+
+<Tree chapter="01-argocd-architecture" />
+
+## 問答
+
+<Q
+  id="ARGO-01"
+  level="2"
+  bloom="Understand"
+  goal="能否把 reconcile 拆成 desired、live、diff 三段，並說出各由誰負責"
+  q="我 merge 了一個 commit 到 Git。從這一刻到叢集裡的 Pod 被換掉，Argo CD 內部依序發生什麼事？"
+  en="Walk me through what happens inside Argo CD between a Git merge and the Pods being replaced."
+  hint="先想三個問題：誰知道 Git 變了？誰把 Git 內容變成 YAML？誰知道叢集現在長什麼樣子？"
+  right="ARGO-02｜你提到 controller 有 cluster cache。那我們往下追它的代價。"
+  partial="ARGO-03｜流程大致對，但你說的「比對」比對的是哪兩份資料？從這裡補起。"
+  wrong="ARGO-03｜先確認一個前提：Argo CD 拿來比較的 YAML 是 Git 裡的原始檔嗎？"
+  unknown="ARGO-03｜先不管整條流程，只看「比較」這一步。"
+>
+
+#### 面試回答
+
+Argo CD 靠 webhook 或定期輪詢發現新 commit。application-controller 請 repo-server 用 Helm、Kustomize 等工具產生 desired manifests，結果以 commit SHA 為 key 快取。controller 同時用 watch 維護一份叢集的 live state，兩邊比較後得到 Synced 或 OutOfSync。如果開了 auto-sync，controller 會依 phase、wave、kind 的順序 apply。之後換 Pod 的是 Deployment controller，不是 Argo CD；Argo CD 只觀察 health。
+
+#### 深入解析
+
+1. **發現變更**：預設輪詢間隔 `timeout.reconciliation` 為 120 秒，再加上最多 60 秒 jitter，所以最壞約 3 分鐘。webhook 只是讓 refresh 提早發生，不會取代輪詢；webhook 掉了，輪詢仍會補上。
+2. **算出 desired**：repo-server 解析 `targetRevision` 成 commit SHA、checkout、執行 template 工具。這一步是 CPU、磁碟與 fork 密集的工作。
+3. **取得 live**：來自 controller 記憶體中的 cluster cache，不是每次都去查 API server。
+4. **Diff 與 health**：正規化欄位後比較，並計算每個資源的 health。
+5. **Sync**：這是另一個 queue，跟 reconcile 分開處理。
+
+#### 實務範例
+
+「merge 之後三分鐘才更新」通常不是故障，而是 webhook 沒有送達、退回輪詢。檢查 `argocd_webhook_requests_total` 是否有增加，就能分辨。
+
+#### 取捨與限制
+
+把輪詢縮短到 30 秒看似更即時，但每個 App 都會更頻繁地 refresh，壓力轉到 Git 與 repo-server。要即時應該用 webhook，輪詢只當保底。
+
+</Q>
+
+<Q
+  id="ARGO-02"
+  parent="ARGO-01"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-01、list/watch"
+  goal="能否由設計推出代價：快取用記憶體換 API 請求，而且範圍比 App 管理的資源更大"
+  q="一個叢集只有 20 個 App，但 application-controller 用了 10 GB 記憶體。這合理嗎？你會怎麼證明？"
+  en="Only 20 Applications, yet the application-controller uses 10 GB of memory. Is that plausible, and how would you prove it?"
+  hint="cluster cache 裡裝的是「Argo CD 管理的資源」，還是「controller 能看到的資源」？"
+  right="ARGO-04｜既然任何資源的變更事件都會進來，除了記憶體，CPU 會發生什麼事？"
+  partial="ARGO-04｜你抓到快取了。再想想：這些物件不只佔空間，還會一直變。"
+  wrong="你可能假設記憶體跟 App 數成正比。重看第 3 點：快取範圍由 controller 能 list/watch 的 kind 決定。理解後再答一次。"
+  unknown="ARGO-03｜先弄清楚 live state 從哪裡來。"
+>
+
+#### 面試回答
+
+合理。cluster cache 會存 controller 能發現的**所有**資源種類，不只 Argo CD 管理的那些。所以記憶體跟「叢集物件總數與大小」比較有關，跟 App 數不一定有關。我會看 `argocd_cluster_api_resource_objects` 和 `argocd_cluster_api_resources`，再用 kubectl 找出數量最多的 kind。如果是 Argo CD 不需要的種類，就用 `resource.exclusions` 排除。
+
+#### 深入解析
+
+為什麼要快取全部？因為 Argo CD 要畫出資源樹（Deployment → ReplicaSet → Pod），這些子資源不在 Git 裡，要靠 ownerReference 往下找；它也要能找出 orphaned resources。代價就是記憶體與事件處理量。
+
+這裡需要兩個證據互相印證：
+
+| 證據                                  | 支持「快取太大」               | 不支持                                |
+| ------------------------------------- | ------------------------------ | ------------------------------------- |
+| `argocd_cluster_api_resource_objects` | 數十萬以上                     | 只有幾千                              |
+| 重啟後記憶體曲線                      | 首次 list 後立刻升到高點並持平 | 緩慢持續上升，比較像洩漏或 queue 堆積 |
+
+只看到記憶體高就說「要加 shard」是跳過診斷。只有一個叢集時，加 shard 根本沒有用（見 SCALE-04）。
+
+#### 實務範例
+
+```yaml
+# argocd-cm：排除高數量、又不需要在 UI 看到的種類
+resource.exclusions: |
+  - apiGroups: ["wgpolicyk8s.io"]
+    kinds: ["PolicyReport", "ClusterPolicyReport"]
+    clusters: ["*"]
+```
+
+#### 取捨與限制
+
+被排除的 kind 在 Argo CD 眼中等於不存在：不能部署、不顯示、不算 health。排除前要確認沒有任何 App 的 Git 裡含有它。
+
+</Q>
+
+<Q
+  id="ARGO-03"
+  parent="ARGO-01"
+  level="2"
+  bloom="Understand"
+  needs="Helm / Kustomize 基礎"
+  goal="補強：desired state 是計算結果，不是檔案本身"
+  q="Git 完全沒有新 commit，叢集也沒人動過，App 有可能從 Synced 變成 OutOfSync 嗎？"
+  en="With no new commit and no manual change, can an Application go from Synced to OutOfSync?"
+  hint="desired state 是「Git 的檔案」經過某個工具之後的輸出。除了檔案，還有哪些輸入？"
+  right="ARGO-05｜沒錯，兩邊的輸入都會變。那我給你一個一直來回跳的例子。"
+  partial="ARGO-05｜你找到其中一個來源了。接著看 live 那一側的來源。"
+  wrong="你把 desired 當成 Git 檔案本身。把它想成函數 `render(檔案, 工具版本, 外部 chart, 參數)`，任何一個輸入變了，輸出就可能變。用這個想法再答一次。"
+  unknown="想像你的 App 用了 `chart: redis, version: 18.x`。`18.x` 今天和昨天指向同一個版本嗎？想清楚後回來再答。"
+>
+
+#### 面試回答
+
+可以。desired state 是 render 的結果，不是 Git 檔案本身。Helm 版本範圍指到新 chart、Kustomize remote base 變了、Argo CD 升級換了內建 Helm 版本，或 template 用了隨機函數，都會讓輸出改變。live 那側也可能被 controller、admission webhook 或 API server 的預設值改變。
+
+#### 深入解析
+
+把它看成兩個函數的比較：
+
+- `desired = render(commit, chart, 工具版本, 參數, 叢集版本與 API 清單)`
+- `live = 物件經過 defaulting、mutating webhook、controller 修改後的樣子`
+
+**版本實例**：Argo CD 3.5 把內建 Helm 從 3.19 升到 4.2，官方升級文件明確指出，`null` 值的處理方式不同，有些 chart 沒改也會變成 OutOfSync。所以「升級 Argo CD」本身就是一次可能影響所有 App 的 render 變更。
+
+另一個相反的陷阱：manifest 預設快取 24 小時，key 是 commit SHA。chart 內容被改卻**沒有**升版本號時，Argo CD 可能一天都不知道。
+
+#### 實務範例
+
+升級前先比較輸出：用新舊兩版 Helm 對最常用的 chart 執行 `helm template`，輸入要包含相同的 `--namespace`、values、`--kube-version`，再 diff。
+
+#### 取捨與限制
+
+解法是固定版本：chart 用確切版本、remote base 用 commit SHA。代價是要有人（或 Renovate 之類的工具）負責更新。
+
+</Q>
+
+<Q
+  id="ARGO-04"
+  parent="ARGO-02"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-02"
+  goal="能否理解事件驅動的放大效應，並分辨 refresh 與重新產生 manifest"
+  q="沒有任何人部署，controller 的 CPU 卻長期滿載。可能是什麼在驅動它？"
+  en="Nobody is deploying, but the controller's CPU is pinned. What could be driving it?"
+  hint="App 不是只在 Git 變更時才 refresh。叢集裡有哪些物件每幾秒就會更新自己的 status？"
+  right="SCALE-01｜很好，這就是規模問題的起點。進入下一章：如果 queue 已經塞住，怎麼判斷塞在哪裡？"
+  partial="SCALE-01｜你想到輪詢，但也要想到 watch 事件。帶著這兩個來源進入規模章節。"
+  wrong="先釐清：App 的任何一個資源變更，預設都會觸發 App refresh，跟有沒有人部署無關。再想一次哪些資源常常變。"
+  unknown="ARGO-02｜回到 cluster cache：它靠 watch 更新，那每個事件進來後會發生什麼？"
+>
+
+#### 面試回答
+
+預設情況下，App 所屬的資源一有變更就會 refresh 該 App。如果某個 controller 每幾秒就更新 status，例如 ExternalSecret 的 refreshTime，或資源之間互相觸發，App 就會不停 reconcile。我會先看 `argocd_cluster_events_total` 是哪一種 kind 最多，再用 `ignoreResourceUpdates` 忽略那些沒有意義的欄位。
+
+#### 深入解析
+
+驅動來源有三類，要分開確認：
+
+| 來源           | 特徵                                 | 證據                                       |
+| -------------- | ------------------------------------ | ------------------------------------------ |
+| Watch 事件     | 平時就高，與某種 kind 的更新頻率一致 | `argocd_cluster_events_total` 依 kind 排序 |
+| 週期輪詢       | 每 2–3 分鐘出現尖峰                  | `argocd_app_reconcile` 呈週期性            |
+| self-heal 互搏 | 同一個 App 不斷 sync                 | `argocd_app_sync_total` 持續增加           |
+
+`resource.ignoreResourceUpdatesEnabled` 預設已開啟，但它只忽略你或內建規則指定的欄位；而且**若 health 改變，仍會 reconcile**，所以不會因此漏掉故障。
+
+注意它和 `ignoreDifferences` 不同：前者決定「要不要重算」，後者決定「算出來的差異要不要算數」。
+
+#### 實務範例
+
+```yaml
+# argocd-cm
+resource.customizations.ignoreResourceUpdates.external-secrets.io_ExternalSecret: |
+  jsonPointers:
+    - /status/refreshTime
+```
+
+#### 常見誤解
+
+「把 `--status-processors` 調高」：這會讓無意義的工作做得更快，也可能把壓力轉嫁給 repo-server。先減少事件，再加處理能力。
+
+</Q>
+
+<Q
+  id="ARGO-05"
+  parent="ARGO-03"
+  level="4"
+  bloom="Analyze"
+  needs="ARGO-03、server-side apply"
+  goal="能否用證據找出「誰在改這個欄位」，而不是直接忽略差異"
+  q="一個 Deployment 每隔幾分鐘就在 Synced 和 OutOfSync 之間來回，而且開了 self-heal。你怎麼找出原因？有哪幾種解法？"
+  en="A Deployment flaps between Synced and OutOfSync with self-heal on. How do you find the cause, and what are your options?"
+  hint="Kubernetes 物件會記錄每個欄位最後由哪個 manager 寫入。"
+  right="ARGO-06｜你選了把欄位交給 HPA 管。那 sync 顯示成功，服務就一定好了嗎？"
+  partial="ARGO-06｜會用 ignoreDifferences 很好，但要先說明「為什麼可以忽略」。接著看另一個常混淆的概念。"
+  wrong="關掉 self-heal 只是讓症狀消失，兩個寫入者仍然對欄位有不同意見。先問：是誰寫了這個欄位？"
+  unknown="ARGO-03｜先複習 live 那一側會被誰改變。"
+>
+
+#### 面試回答
+
+這是兩個寫入者在搶同一個欄位。我先看 diff 是哪個欄位，再用 `kubectl get deploy X -o yaml --show-managed-fields` 找出誰寫的。若是 HPA 改 replicas，正解是從 Git 移除 `replicas`，讓 HPA 成為唯一擁有者。若是 webhook 注入的欄位，就用 `ignoreDifferences` 精準忽略。若是有人手動改，那就是 self-heal 正常運作，該處理的是流程。
+
+#### 深入解析
+
+判斷順序是「誰該擁有這個欄位」：
+
+| 情況                          | 正確的擁有者 | 做法                                                 |
+| ----------------------------- | ------------ | ---------------------------------------------------- |
+| HPA / KEDA 改 `spec.replicas` | autoscaler   | Git 不寫這個欄位                                     |
+| Webhook 注入 sidecar 或 label | webhook      | `ignoreDifferences`，用 `managedFieldsManagers` 指定 |
+| API server 補預設值           | API server   | 改用 server-side diff，或把預設值寫進 Git            |
+| VPA 或 operator 改 resources  | 看設計       | 只能選一方                                           |
+
+兩個容易漏的細節：
+
+- `ignoreDifferences` 預設**只影響 diff，不影響 sync**。其他欄位觸發 sync 時，Argo CD 仍會把被忽略的欄位寫回 Git 的值。要加上 sync option `RespectIgnoreDifferences=true`。
+- self-heal 有退避：初始 2 秒、倍率 3、上限 300 秒。所以「每隔幾分鐘」這個頻率本身不能證明是輪詢造成的。
+
+Server-side diff（v3.1 起為 stable；啟用 server-side apply 時會自動使用）會用 dry-run 讓 API server 算出預測結果，能消除許多由預設值造成的假差異，代價是增加 API server 請求。
+
+#### 實務範例
+
+```yaml
+spec:
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jqPathExpressions:
+        - '.spec.template.spec.containers[] | select(.name == "istio-proxy")'
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+```
+
+#### 取捨與限制
+
+忽略範圍越大，GitOps 的保證越弱：被忽略的欄位即使被惡意修改，也不會有人知道。所以要忽略具體路徑，不要忽略整個 `spec`。
+
+</Q>
+
+<Q
+  id="ARGO-06"
+  parent="ARGO-05"
+  level="3"
+  bloom="Understand/Apply"
+  needs="ARGO-05"
+  goal="區分 sync status 與 health status，並知道 CRD 的 health 不會自動存在"
+  q="Argo CD 顯示 Synced 且 Healthy，使用者卻一直收到 500。這是 Argo CD 的 bug 嗎？"
+  en="Argo CD says Synced and Healthy, but users get 500s. Is that a bug in Argo CD?"
+  hint="Synced 回答什麼問題？Healthy 又是根據什麼判斷的？"
+  right="ARGO-07｜你說 Healthy 只看 Kubernetes status。那排序要怎麼靠 health 保證？"
+  partial="ARGO-07｜你分清楚了 sync 和 health。再看 health 如何影響部署順序。"
+  wrong="先用一句話分別定義：Synced 是「live 等於 desired」，跟「服務正常」有任何關係嗎？"
+  unknown="把一個設定錯誤的資料庫密碼寫進 Git 並部署成功。Argo CD 的職責到哪裡為止？想好後再答。"
+>
+
+#### 面試回答
+
+不是。Synced 只代表叢集和 Git 一致；設定本身是錯的，一致地部署上去仍是錯的。Healthy 是根據資源 status 判斷，例如 Deployment 的 replicas 可用，而它又取決於 readiness probe。probe 只檢查 process 有沒有活著，就測不出 500。真正的使用者體驗要看 SLI，並用漸進式交付的分析步驟把關。
+
+#### 深入解析
+
+三層保證，每一層都不能推出下一層：
+
+1. **Synced**：API server 接受了物件，且與 desired 一致。
+2. **Healthy**：Kubernetes 或自訂 health check 認為資源達到期望狀態。
+3. **服務正常**：使用者的請求成功。這要由 metrics 判斷（見 CD-02）。
+
+CRD 的坑：Argo CD 沒有對應 health check 的 custom resource 不會影響 App health，所以可能資料庫還在建立，App 就已經 Healthy。要在 `argocd-cm` 用 Lua 寫 health check。
+
+另外 v3.4 起，單一資源不見不再使 App 變成 `Missing`，只有全部資源都不存在才會。靠 health 偵測「有東西不見了」的自動化，應該改看 `OutOfSync`。
+
+#### 常見誤解
+
+「Healthy 就可以自動 promote 到 production」：這等於把 readiness probe 的品質當成 release 品質。
+
+</Q>
+
+<Q
+  id="ARGO-07"
+  parent="ARGO-06"
+  level="4"
+  bloom="Analyze/Evaluate"
+  needs="ARGO-06"
+  goal="理解 wave 的推進條件、適用範圍，以及它不能解決的執行期依賴"
+  q="你用 sync wave 讓資料庫先於 API 部署。第一次部署卡住不動，永遠到不了 API 那一波。為什麼？而且就算成功了，這樣設計足夠嗎？"
+  en="You used sync waves to deploy a database before the API, and the first sync hangs before the API wave. Why? And is this design sufficient even when it works?"
+  hint="Argo CD 用什麼條件決定「這一波完成了」？那六個月後資料庫重啟時，wave 還有作用嗎？"
+  right="SCALE-01｜這條路線你已經掌握。接著看規模變大之後，同樣的機制會在哪裡塞住。"
+  partial="AOPS-03｜你答出 health 的條件了。用一個真的卡住的情境來練習排查。"
+  wrong="wave 不是「apply 完就走」。先回想：Argo CD 等的是 apply 成功，還是 healthy？"
+  unknown="ARGO-06｜先回到 health status，它就是 wave 前進的條件。"
+>
+
+#### 面試回答
+
+Argo CD 會等這一波所有資源都 synced 而且 healthy，才進下一波。如果前面的波次裡有資源永遠不會 healthy，後面就永遠不會執行；典型例子是資料庫需要的 Secret 放在更後面的 wave，形成循環。就算成功，也只保證**這次 sync 的順序**，不保證執行期。API 仍要能承受資料庫暫時不可用，也就是要有重試和正確的 readiness。
+
+#### 深入解析
+
+排序依據是：phase → wave → kind → name。每次會找出「第一個含有 out-of-sync 或 unhealthy 資源」的 wave，處理後再重複，波次之間預設停 2 秒，給其他 controller 反應時間。prune 時順序相反，從高 wave 開始刪。
+
+常見的卡住原因：
+
+- 依賴順序寫反，或同一波內互相等待。
+- 該 kind 的 health check 對初始狀態回報 `Progressing`，但外部條件永遠不會滿足，例如等 LoadBalancer IP 的 Service。
+- Hook Job 設了 `ttlSecondsAfterFinished`，Argo CD 還沒讀到結果就被刪掉，因此一直等。官方文件明確建議改用 hook-delete-policy。
+
+wave 只在**同一個 App** 內有效。跨 App 要用 app-of-apps（並為 Application 設定 health check）或 ApplicationSet 的 progressive sync。
+
+#### 取捨與限制
+
+wave 適合「技術上必須先存在」的東西，例如 CRD、Namespace。把業務服務之間的依賴也寫成十幾個 wave，會讓部署變成一條脆弱的長鏈：任何一個不健康，全部停住。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                        | 為什麼錯                                                    | 面試官會追問                                      |
+| --------------------------- | ----------------------------------------------------------- | ------------------------------------------------- |
+| Redis 掛了會遺失資料        | Redis 是可拋棄快取，狀態都在 Kubernetes 物件裡              | 那 Redis 清空後會發生什麼尖峰？（SCALE-07）       |
+| Argo CD 直接 `helm install` | 它執行 `helm template`，再自己 apply，所以沒有 Helm release | Helm hook 怎麼辦？`lookup` 函數呢？               |
+| 有 webhook 就不需要輪詢     | webhook 可能遺失，輪詢是保底                                | 怎麼發現 webhook 壞了？                           |
+| refresh 就是 sync           | refresh 只重新比較，sync 才會寫入                           | hard refresh 又多做了什麼？（丟棄 manifest 快取） |
+
+## 故障情境
+
+**情境（模擬）**：週一早上 9 點，所有團隊回報「merge 後 10 分鐘還沒部署」。你看到：
+
+```text
+argocd_app_reconcile p95            45s   （平時 2s）
+workqueue_depth{app_reconciliation_queue} 1800  （平時 < 20）
+repo-server CPU                     95%
+argocd_git_request_total{ls-remote} 正常
+目標叢集 API server 延遲             正常
+```
+
+**請先自己推理再往下看。**
+
+- 支持「repo-server 是瓶頸」：CPU 滿載，而 reconcile 時間大多花在產生 manifest，queue 因此堆積。
+- 已降低可能性：Git 端與 API server 都正常。
+- **還不能斷定根因**：為什麼 CPU 突然滿？可能是一個影響所有 App 的 monorepo commit、Redis 剛重啟使快取全失，或有人升級了 chart。下一步要查最近的 commit、Redis 重啟時間與 repo-server 的 log，三者的處置不同。
+
+## 熟練度評估
+
+| Level | 你能做到                                                                       |
+| ----- | ------------------------------------------------------------------------------ |
+| 1     | 說出 repo-server、application-controller、argocd-server 各做什麼               |
+| 2     | 解釋為什麼沒有 commit 也會 OutOfSync（ARGO-03）                                |
+| 3     | 用 managedFields 找出欄位擁有者並正確處理（ARGO-05）                           |
+| 4     | 從 metrics 分辨事件、輪詢、self-heal 三種負載（ARGO-04），並說明 wave 的限制   |
+| 5     | 把「desired 是函數輸出」的想法用到別的系統，例如 Terraform 沒改程式碼卻有 diff |
+
+**Hands-on 驗證**：在 kind 叢集安裝 Argo CD，建立一個 `replicas: 2` 的 Deployment 與 HPA，開 self-heal。能重現來回跳動、用 `--show-managed-fields` 指出兩個 manager、並用「移除欄位」修好，才算 Level 3。自評不能取代這個練習。
+
+## 複習題
+
+<R
+  id="ARGO-51"
+  from="ARGO-03"
+  q="Terraform 程式碼沒改，`terraform plan` 卻出現差異。用你對 Argo CD 的理解，列出可能的來源。"
+>
+
+同一個模型：desired 是「程式碼 + provider 版本 + module 版本 + data source 查詢結果」的輸出，live 是雲端的實際狀態。所以 provider 升級、module 版本範圍、data source 回傳了新的 AMI，或有人從 console 修改，都會造成差異。差別在於 Terraform 多了一份 state，所以還要考慮 state 與實際狀態不一致。
+
+</R>
+
+<R
+  id="ARGO-52"
+  from="ARGO-04"
+  q="你寫了一個 operator，每 5 秒把目前時間寫進 CR 的 `status.lastChecked`。叢集裡有 3,000 個這種 CR。誰會受害？"
+>
+
+每秒約 600 次寫入。etcd 與 API server 承擔寫入和 watch 扇出；Argo CD 收到每個事件，沒有忽略規則時會觸發 App refresh；其他 watch 這種 CR 的 controller 也一樣。治本是只在狀態**有意義地改變**時才寫 status；治標是在 Argo CD 設定 `ignoreResourceUpdates`。
+
+</R>
+
+<R
+  id="ARGO-53"
+  from="ARGO-07"
+  q="有人提議用 PreSync Job 檢查資料庫是否就緒，取代 API 的重試邏輯。你同意嗎？"
+>
+
+不同意。PreSync 只在 sync 時執行一次，資料庫在凌晨三點 failover 時沒有任何 sync 發生。API 仍需重試、逾時與正確的 readiness。PreSync 適合 migration 或部署前檢查這種「每次發布一次」的工作，而且 selective sync 不會執行 hook。
+
+</R>
+
+## 參考資料
+
+- [Architecture](https://argo-cd.readthedocs.io/en/stable/operator-manual/architecture/)、[Reconcile Optimization](https://argo-cd.readthedocs.io/en/stable/operator-manual/reconcile/)
+- [Diff Strategies](https://argo-cd.readthedocs.io/en/stable/user-guide/diff-strategies/)、[Sync Phases and Waves](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-waves/)
+- [Sync Options](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/)、[v3.4 → v3.5 升級說明](https://argo-cd.readthedocs.io/en/latest/operator-manual/upgrading/3.4-3.5/)

@@ -1,0 +1,44 @@
+---
+title: DevOps at Scale
+description: 以面試追問的方式，練習大規模 Argo CD、Prometheus、CI/CD、供應鏈安全、Terraform 與平台工程。
+---
+
+這個網站假設你已經會用這些工具，所以不問「Argo CD 是什麼」，而是問：**規模變大時，哪裡先壞？你怎麼證明？你願意放棄什麼？**
+
+## 怎麼使用
+
+1. 看到題目，先**開口回答 60 秒**，再打開參考答案。
+2. 誠實選擇「答對、部分答對、答錯、不知道」。每個選擇會接到**不同的追問**，就像面試官依你的回答往下挖。
+3. 你的選擇會決定下次複習的時間。隔幾天到[練習與複習](/devops-guide/practice/)頁，用**換了情境**的題目確認自己是真的懂，而不是記得答案。
+
+進度只存在這台裝置的瀏覽器中，不會上傳。
+
+## 章節
+
+| 部分          | 章節                                                                      | 核心問題                              |
+| ------------- | ------------------------------------------------------------------------- | ------------------------------------- |
+| I · GitOps    | [01 架構與 reconcile](/devops-guide/chapters/01-argocd-architecture/)     | 一次 commit 如何變成執行中的 Pod？    |
+|               | [02 大規模瓶頸](/devops-guide/chapters/02-argocd-scale/)                  | 數千個 App 時，哪個元件先撐不住？     |
+|               | [03 多叢集與爆炸半徑](/devops-guide/chapters/03-argocd-fleet/)            | 一個錯誤最多能弄壞多少叢集？          |
+|               | [04 故障排查與災難復原](/devops-guide/chapters/04-argocd-operations/)     | 卡住、誤刪、整個毀損時怎麼救？        |
+| II · 可觀測性 | [05 Prometheus 內部機制](/devops-guide/chapters/05-prometheus-internals/) | 記憶體用在哪裡？                      |
+|               | [06 大叢集瓶頸](/devops-guide/chapters/06-prometheus-scale/)              | Cardinality 暴增時怎麼找、怎麼止血？  |
+|               | [07 長期儲存](/devops-guide/chapters/07-metrics-long-term/)               | Thanos 與 Mimir 各把複雜度放在哪裡？  |
+|               | [08 告警、Logs、Traces](/devops-guide/chapters/08-alerting-logs-traces/)  | 監控自己掛了，誰告訴你？              |
+| III · 交付    | [09 CI 平台](/devops-guide/chapters/09-ci-platform/)                      | CI 慢，到底慢在哪裡？                 |
+|               | [10 漸進式交付](/devops-guide/chapters/10-progressive-delivery/)          | Canary 的判斷可信嗎？資料庫怎麼退回？ |
+| IV · 安全     | [11 Secrets 與供應鏈](/devops-guide/chapters/11-secrets-supply-chain/)    | 簽章到底證明了什麼？                  |
+|               | [12 Policy 與 admission](/devops-guide/chapters/12-policy-admission/)     | 安全控制如何讓整個叢集停擺？          |
+| V · 平台      | [13 Terraform 規模化](/devops-guide/chapters/13-terraform-scale/)         | Apply 到一半死掉，怎麼復原？          |
+|               | [14 平台工程與 DORA](/devops-guide/chapters/14-platform-engineering/)     | 怎麼讓人願意用，又怎麼證明有效？      |
+
+每章最後一題會接到下一章，可以從頭走到尾，也可以直接挑弱點。
+
+## 內容約定
+
+- **數字**：題目中的規模、log 與 metric 都是**模擬**的教學情境，不是某家公司的真實事故；引用真實事件時會附上來源。
+- **範圍值**：標示「示意」或「約」的數字用來練習估算，不是官方上限。請在自己的環境量測。
+- **版本**：以 Argo CD v3.6、Prometheus v3.17、Kyverno v1.20、Terraform v1.17、Kubernetes v1.38 等版本的官方文件為準，其他版本可能不同。
+- **題目來源**：題目依主題設計，不宣稱是任何公司的真實考題。
+
+Kubernetes 本身的內部機制請看 [K8s Internals Handbook](https://w22116972.github.io/k8s-guide/)。

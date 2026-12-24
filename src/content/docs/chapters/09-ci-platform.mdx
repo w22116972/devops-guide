@@ -1,0 +1,374 @@
+---
+title: 09 · CI 平台與 runner 擴展
+description: CI 變慢的診斷、runner 自動擴縮、快取正確性、flaky test、runner 隔離與數百個 repo 的 pipeline 治理。
+---
+
+import Q from '../../../components/Q.astro';
+import R from '../../../components/R.astro';
+import Tree from '../../../components/Tree.astro';
+
+## 主題總覽
+
+CI 是所有工程師每天都在等的系統，也是握有大量憑證、會執行任意程式碼的系統。所以有兩條主線：**回饋時間**與**信任邊界**。內容以 GitHub Actions 與 Actions Runner Controller（ARC）舉例，原理適用於 GitLab CI 等系統。
+
+## 知識地圖
+
+```mermaid
+flowchart TB
+  accTitle: 一次 CI 等待時間的組成
+  accDescr: 從 push 到得到結果，時間包含排隊等 runner、節點與 Pod 啟動、環境準備與快取下載、實際建置測試，以及失敗重跑。每一段的瓶頸與解法不同。
+  p["git push"]:::ext --> q["排隊<br/>runner 上限"]:::cp
+  q --> n["啟動<br/>節點、映像"]:::node
+  n --> s["準備<br/>checkout、快取"]:::store
+  s --> b["建置與測試<br/>critical path"]:::cp
+  b --> r{"flaky？"}:::fail
+  r -->|"重跑"| q
+  r -->|"通過"| d["結果"]:::ext
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+```
+
+## 先備知識
+
+- 容器映像的 layer 與快取。
+- 排隊理論的直覺：使用率越接近 100%，等待時間成長得越快。
+- FLEET-52：能改 pipeline，就等於擁有 pipeline 的身分。
+
+## 問題樹
+
+<Tree chapter="09-ci-platform" />
+
+## 問答
+
+<Q
+  id="CI-01"
+  level="4"
+  bloom="Analyze"
+  goal="能否先拆解時間並看分布，再找 critical path"
+  q="開發者抱怨 CI 要 40 分鐘。你要把它降到 10 分鐘。第一步做什麼？"
+  en="Developers complain CI takes 40 minutes; you're asked to get it to 10. What's your first step?"
+  hint="40 分鐘是平均還是最慢的那次？其中有多少時間真的在執行？"
+  right="CI-02｜拆解後，發現 40 分鐘裡有 18 分鐘在排隊。"
+  partial="CI-02｜你會看步驟時間，但排隊時間通常不在步驟紀錄裡。來看這一段。"
+  wrong="「換更大的機器」或「平行化」都是解法，但你還不知道問題在哪。如果 18 分鐘是在排隊，換大機器有用嗎？"
+  unknown="把一次 CI 想成寄包裹：等收件、運送、處理、退件重寄。你會先量哪一段？"
+>
+
+#### 面試回答
+
+先量測，不先優化。我把 push 到得到結果的時間拆成排隊、啟動、準備、執行、重跑五段，並看 p50 和 p95。接著畫出 job 的依賴圖，找 critical path，因為只有縮短這條路徑，總時間才會變短。最後依可節省的時間乘以執行頻率排序。常見的情況是最大的一塊不在程式編譯，而是排隊或 flaky test 造成的重跑。
+
+#### 深入解析
+
+為什麼要看 critical path：有三個平行 job，分別是 8、12、35 分鐘。把 12 分鐘的優化到 5 分鐘，總時間仍是 35 分鐘。
+
+| 段落 | 訊號                   | 常見解法                   |
+| ---- | ---------------------- | -------------------------- |
+| 排隊 | job queued → started   | 增加容量、消除尖峰         |
+| 啟動 | started → 第一個步驟   | 預熱節點、縮小映像         |
+| 準備 | checkout、依賴安裝     | 淺層 clone、快取           |
+| 執行 | critical path          | 平行切分、只跑受影響的部分 |
+| 重跑 | 同一 commit 的重試次數 | 隔離 flaky test            |
+
+也要分兩種目標：**PR 回饋時間**（開發者在等）和 **merge 到 production 的時間**。前者可以只跑受影響的測試，完整測試放到 merge 之後，代價是問題會晚一點被發現。
+
+#### 取捨與限制
+
+目標「10 分鐘」要有理由：約在這個長度內，開發者比較會留在原本的工作上。從 40 降到 12 的價值，遠大於從 12 降到 10。
+
+</Q>
+
+<Q
+  id="CI-02"
+  parent="CI-01"
+  level="4"
+  bloom="Analyze"
+  needs="CI-01"
+  goal="理解自動擴縮的延遲鏈，以及使用率與等待時間的非線性關係"
+  q="你用 ARC 在 Kubernetes 上跑 runner，可自動擴到 200 個。平均使用率才 50%，為什麼每天早上仍要排隊 18 分鐘？"
+  en="You run ARC on Kubernetes, scaling to 200 runners with 50% average utilization. Why is there still an 18-minute queue every morning?"
+  hint="從「有新 job」到「Pod 真的開始執行」，中間經過哪些元件？平均 50% 會隱藏什麼？"
+  right="CI-03｜排隊解決了。現在看快取：更快，但還正確嗎？"
+  partial="CI-03｜你想到冷啟動。也要檢查 maxRunners 與節點上限哪個先到。接著談快取。"
+  wrong="平均值包含半夜。請用早上 9 點那十分鐘的需求與供給重新思考。"
+  unknown="OBS-05｜先練習「平均值會掩蓋尖峰」的思路，再想節點啟動需要多久。"
+>
+
+#### 面試回答
+
+平均 50% 包含夜間，早上的尖峰需求可能遠超過 200。而且即使沒到上限，擴展也有延遲鏈：listener 收到 job、建立 runner Pod、cluster autoscaler 或 Karpenter 開節點、下載數 GB 的 runner 映像，才開始執行。我會先分辨是撞到 `maxRunners`，還是 Pod 卡在 Pending。前者調上限，後者用 `minRunners` 在上班前預熱，並縮小或預載映像。
+
+#### 深入解析
+
+ARC（runner scale set 模式）的流程：listener 對 GitHub 維持 HTTPS long poll，收到 `Job Available` 後，調整 EphemeralRunnerSet 的副本數；每個 runner 用一次性的 JIT 設定註冊，跑完一個 job 就刪除。這是**每個 job 一個乾淨環境**，隔離好，但每次都要付啟動成本。
+
+兩種排隊的證據不同：
+
+| 現象                       | 瓶頸                 | 處理                           |
+| -------------------------- | -------------------- | ------------------------------ |
+| runner 數等於 `maxRunners` | 上限                 | 提高上限，或依優先級分池       |
+| Pod 大量 Pending           | 節點容量或配額       | 預熱、檢查雲端 quota 與子網 IP |
+| Pod Running 但 job 未開始  | 映像、註冊、API 限流 | 看 runner log                  |
+
+`minRunners` 是**閒置** runner 的數量，會加在已分配的 job 數之上，所以它是緩衝，不是總數。
+
+#### 實務範例
+
+成本比較：讓 20 個 runner 從 08:30 到 10:00 待命，對比 150 位工程師每天多等 10 分鐘。幾乎總是預熱比較便宜，這種計算比「使用率太低」更有說服力。
+
+#### 取捨與限制
+
+用 Spot 節點能大幅降低成本，但中斷會讓 job 失敗並重跑。適合短、可重試的測試；不適合 production 部署或長時間的 job。
+
+</Q>
+
+<Q
+  id="CI-03"
+  parent="CI-02"
+  level="4"
+  bloom="Analyze"
+  needs="CI-02、SCALE-51"
+  goal="理解快取 key 的正確性與快取帶來的信任問題"
+  q="加入依賴快取後，CI 快了 8 分鐘。兩週後出現「本機壞、CI 綠燈」，而且清掉快取就會重現。怎麼發生的？快取還可能有什麼安全問題？"
+  en="Dependency caching saved 8 minutes. Two weeks later, code broken locally is green in CI, and clearing the cache reproduces the failure. How did that happen? And what security risk can caches carry?"
+  hint="快取的 key 包含了哪些輸入？`restore-keys` 找不到完全相符時會做什麼？"
+  right="CI-04｜快取的兩面都掌握了。接著是另一種「綠燈不可信」。"
+  partial="CI-04｜正確性說明清楚了，也請記得快取可跨 workflow 傳遞內容。接著看 flaky。"
+  wrong="快取不會自己「過期」。它回傳錯誤內容，代表 key 認為兩種不同的輸入是一樣的。漏了什麼？"
+  unknown="SCALE-02｜回想 Argo CD 的 manifest 快取，key 是如何決定失效的？"
+>
+
+#### 面試回答
+
+key 沒有涵蓋所有輸入，或 `restore-keys` 用前綴命中了舊快取，裡面殘留已從 lockfile 移除的套件。程式仍引用它，CI 因為殘留而通過，乾淨環境就失敗。修法是用 lockfile、工具版本、OS 的雜湊當 key，並從乾淨目錄安裝，只快取下載檔，不快取安裝結果。安全上，快取會跨 workflow 共享，若低信任的 workflow 能寫入，就能毒化之後高權限 workflow 使用的內容。
+
+#### 深入解析
+
+快取**下載檔**（例如 `~/.npm`）比快取**安裝結果**（`node_modules`）安全：前者內容有雜湊驗證，由 `npm ci` 重新組裝；後者是可變的目錄狀態。
+
+快取毒化的路徑：外部貢獻者觸發在預設分支情境執行的 workflow → 寫入惡意快取 → 之後的 release workflow 還原它並發布。GitHub 已針對此調整：低信任事件在預設分支範圍的快取**預設只能讀取**。但 self-hosted runner 上自己掛載的共享磁碟沒有這層保護。
+
+另一個常見問題是效益：還原 3 GB 快取要 2 分鐘，重新安裝只要 90 秒，這種快取是負效益，要量測。
+
+#### 實務範例
+
+```yaml
+- uses: actions/cache@<commit-sha>
+  with:
+    path: ~/.npm
+    key: npm-${{ runner.os }}-node24-${{ hashFiles('package-lock.json') }}
+```
+
+#### 取捨與限制
+
+每晚執行一次**完全不用快取**的建置，是便宜又有效的防護：它能抓到 key 漏掉輸入，也能抓到上游套件被移除的情況。
+
+</Q>
+
+<Q
+  id="CI-04"
+  parent="CI-03"
+  level="4"
+  bloom="Evaluate"
+  needs="CI-01"
+  goal="用機率說明 flaky 的影響，並提出不犧牲訊號的處理"
+  q="每個測試有 99.9% 的穩定率，看起來很好。但 pipeline 有 2,000 個測試，會怎樣？團隊提議「失敗自動重試三次」，你同意嗎？"
+  en="Each test is 99.9% reliable, which sounds fine, but there are 2,000 tests. What happens? The team proposes auto-retrying failures three times. Do you agree?"
+  hint="先算 0.999 的 2,000 次方。再想：重試會把什麼樣的真 bug 藏起來？"
+  right="CI-05｜機率與取捨都清楚。接著看信任邊界。"
+  partial="CI-05｜你算對了機率。請補上重試會掩蓋 race condition。接著談安全。"
+  wrong="單一測試的穩定率不等於整體。想想擲 2,000 次、每次有千分之一機率失敗的硬幣。"
+  unknown="PROM-01｜跟 cardinality 一樣是乘法。先算 10 個測試的情況，再推到 2,000。"
+>
+
+#### 面試回答
+
+全部通過的機率是 0.999 的 2,000 次方，約 13.5%，所以即使程式沒問題，每七次大約有六次會紅燈。大家會習慣按重跑，真正的失敗也被忽略。無條件重試我不同意，因為它會把真實的 race condition 也藏起來。我會重試但**記錄**：重試後才通過的標記為 flaky、自動開單給擁有者，超過門檻就隔離，不擋 merge，但有修復期限。
+
+#### 深入解析
+
+`0.999^2000 ≈ e^-2 ≈ 0.135`。若要讓 pipeline 有 95% 的機率不被 flaky 影響，每個測試的穩定率必須到約 99.9974%。所以在大型測試集中，「很少失敗」遠遠不夠。
+
+重試三次的統計效果很好（單一測試連續失敗的機率變得極小），這正是危險之處：一個有 5% 機率發生的真實資料競爭，會幾乎永遠綠燈，直到進入 production，以每天數百萬次請求執行。
+
+| 做法       | 優點       | 代價                       |
+| ---------- | ---------- | -------------------------- |
+| 直接重試   | 快速止血   | 隱藏真 bug                 |
+| 重試並統計 | 保留訊號   | 需要工具與紀律             |
+| 隔離       | 不擋其他人 | 失去該處的覆蓋，必須有期限 |
+| 刪除       | 誠實       | 要確認價值真的低           |
+
+#### 實務範例
+
+偵測方法：同一 commit 上，同一測試既有通過也有失敗，就是 flaky。這個定義不需要人判斷，可以自動計算。
+
+#### 取捨與限制
+
+隔離區沒有上限就會變成墓地。可設定「隔離數超過 20 個，團隊就停止新增功能測試，先修復」這類規則。
+
+</Q>
+
+<Q
+  id="CI-05"
+  parent="CI-04"
+  level="5"
+  bloom="Analyze"
+  needs="FLEET-02、CI-03"
+  goal="由威脅模型推導 runner 隔離需求，並看出 Docker-in-Docker 的風險"
+  q="你們的 self-hosted runner 跑在 production 叢集裡，用 privileged 的 Docker-in-Docker 建置映像。請以攻擊者的角度，說明一個惡意 PR 能走多遠。"
+  en="Your self-hosted runners live in the production cluster and use privileged Docker-in-Docker to build images. As an attacker, how far can a malicious PR get?"
+  hint="PR 能改哪些檔案？那些檔案在什麼環境、以什麼權限執行？"
+  right="CI-06｜威脅路徑完整。接著談如何對數百個 repo 落實這些規則。"
+  partial="CI-06｜你看到容器逃逸了，也要想到憑證與網路位置。接著談治理。"
+  wrong="「程式碼有 review 才會 merge」沒有用：CI 在 merge **之前**就執行了 PR 的程式碼。"
+  unknown="FLEET-02｜先複習 confused deputy：誰在用誰的權限做事？"
+>
+
+#### 面試回答
+
+PR 可以改測試或 build script，所以等於能在 runner 上執行任意程式碼。privileged 容器很容易逃逸到節點，接著可取得節點上其他 Pod 的 token 與節點的雲端身分，而這個節點在 production 叢集裡，還能直接連到內網服務。所以要把 runner 移到獨立叢集或帳號、不用 privileged 建置、每個 job 用一次性環境、限制對外連線，並讓 PR 階段拿不到任何部署憑證。
+
+#### 深入解析
+
+攻擊路徑：`改 build script → 任意執行 → privileged 逃逸 → 節點身分 → 橫向移動`。每一步都要有獨立的控制：
+
+| 步驟 | 控制                                                              |
+| ---- | ----------------------------------------------------------------- |
+| 觸發 | 外部貢獻者的 PR 需核准才執行；public repo 不用 self-hosted runner |
+| 執行 | 一次性 runner，不重用工作目錄                                     |
+| 逃逸 | rootless BuildKit、gVisor 或 VM 級隔離；獨立節點池                |
+| 憑證 | OIDC 短期憑證，依 branch / environment 限制（SEC-04）             |
+| 橫向 | 封鎖 metadata endpoint、egress allowlist                          |
+
+`pull_request_target` 要特別提：它以**預設分支的 workflow 與 secrets** 執行，本來是為了幫外部 PR 加標籤之類的用途。若又 checkout PR 的程式碼來執行，就把 secrets 交給陌生人。這是反覆出現的漏洞型態。
+
+#### 常見誤解
+
+「runner 是 ephemeral 就安全」：一次性環境防的是**殘留與跨 job 汙染**，擋不住在這一次 job 內偷走憑證或攻擊內網。
+
+#### 取捨與限制
+
+VM 級隔離讓每個 job 多付數秒到數十秒的啟動時間。可以分級：受信任的內部 repo 用較快的池，處理外部程式碼或 release 的用高隔離池。
+
+</Q>
+
+<Q
+  id="CI-06"
+  parent="CI-05"
+  level="5"
+  bloom="Create"
+  needs="CI-05、FLEET-05"
+  goal="在標準化與自主之間設計可演進的共用 pipeline"
+  q="400 個 repo 各自複製貼上 pipeline。你要在全公司加入映像簽章，怎麼做才不用開 400 個 PR，又不會一次弄壞所有人？"
+  en="400 repos each copy-pasted their pipeline. You need image signing everywhere. How do you do it without 400 PRs and without breaking everyone at once?"
+  hint="抽成共用元件後，所有人都引用同一份。那更新它的時候，爆炸半徑是多少？"
+  right="CD-01｜你把 pipeline 當成產品來發布。接著看應用程式怎麼漸進發布。"
+  partial="CD-01｜抽共用元件是對的，但要說明版本策略與採用率。接著看漸進式交付。"
+  wrong="如果 400 個 repo 都引用 `@main`，你一次錯誤的 commit 會影響多少團隊？"
+  unknown="FLEET-05｜回想 ring rollout，把「叢集」換成「repo」。"
+>
+
+#### 面試回答
+
+第一步抽出共用的 reusable workflow，用機器人批次開 PR 完成遷移，這是最後一次大規模修改。共用 workflow 用語意化版本：團隊引用主版本，小更新自動套用，破壞性變更出新主版本。更新依 ring 推出：平台自己的 repo、志願者、其餘。簽章先以「失敗只警告」執行，看採用率到 95% 以上，才在叢集 admission 端強制驗證。
+
+#### 深入解析
+
+核心矛盾：
+
+| 引用方式            | 更新速度        | 風險                         |
+| ------------------- | --------------- | ---------------------------- |
+| `@main`             | 立即            | 爆炸半徑是全部               |
+| `@v3`（可移動 tag） | 快              | tag 可被改動；依賴維護者紀律 |
+| `@<commit-sha>`     | 要靠機器人開 PR | 最安全、可追溯               |
+
+資安建議是固定完整 commit SHA，因為 tag 可以被移動。搭配自動更新機器人，可以兼得可追溯與更新速度。
+
+**強制點放哪裡**：pipeline 中的檢查可以被繞過，因為團隊能修改自己的 workflow。真正的保證應在消費端，也就是叢集只接受有效簽章的映像（POL-05）。pipeline 負責讓正確的事很容易，admission 負責讓錯誤的事不可能。
+
+#### 實務範例
+
+要保留逃生門：允許團隊覆寫個別步驟或加入額外 job。完全不能客製化的範本，會逼特殊需求的團隊離開平台，你反而失去可視性。
+
+#### 取捨與限制
+
+衡量成功的不是「有多少 repo 遷移」，而是「下次全公司變更需要多久」。如果新增一個安全檢查從三個月縮短成一週，這個投資才算有回報。
+
+</Q>
+
+## 常見誤解
+
+| 誤解                        | 為什麼錯                                | 面試官會追問     |
+| --------------------------- | --------------------------------------- | ---------------- |
+| CI 慢就換大機器             | 可能在排隊或等 critical path 以外的東西 | 你怎麼證明？     |
+| 平均使用率低代表容量夠      | 尖峰才決定等待時間                      | 該看哪個百分位？ |
+| 失敗重試可解決 flaky        | 會藏住真正的 race condition             | 怎麼保留訊號？   |
+| ephemeral runner 就等於安全 | 單次 job 內仍可竊取憑證                 | 還缺哪些控制？   |
+
+## 故障情境
+
+**情境（模擬）**：週二下午起，所有 repo 的 job 都卡在 queued，但 runner Pod 數很少，叢集容量充足。
+
+```text
+EphemeralRunnerSet desired=0  current=0
+listener Pod                 Running，30 分鐘沒有新的 log
+GitHub 狀態頁                 正常
+同日上午變更                  更新 egress NetworkPolicy
+手動重建 listener Pod         仍無法收到 job
+```
+
+**推理**：desired 是 0，表示問題在 autoscaler 之前：listener 沒收到 job 訊息。egress 政策變更能解釋 listener 與外部的 long poll 中斷。
+
+**需交叉驗證**：從同一個 namespace 測試對外 HTTPS；也要排除憑證到期（GitHub App 私鑰或 token），它的症狀相似，但重建時 log 會出現認證錯誤。**教訓**：listener 顯示 Running 卻沒有功能，所以要對「有排隊的 job，但沒有 runner 增加」這種**結果**設告警。
+
+## 熟練度評估
+
+| Level | 你能做到                                                          |
+| ----- | ----------------------------------------------------------------- |
+| 2     | 把 CI 時間拆成五段（CI-01）                                       |
+| 3     | 正確設計快取 key 與 runner 預熱（CI-02、CI-03）                   |
+| 4     | 用機率論證 flaky 的影響並設計隔離流程（CI-04）                    |
+| 5     | 做 runner 威脅建模（CI-05），並以 ring 推出共用 pipeline（CI-06） |
+
+**Hands-on 驗證**：選一個自己的 repo，匯出最近 100 次 workflow 的 queued、started、completed 時間，計算各段的 p50 與 p95，找出 critical path 後做**一項**改善，再用相同方法證明效果。
+
+## 複習題
+
+<R
+  id="CI-51"
+  from="CI-04"
+  q="一個請求依序呼叫 30 個微服務，每個可用性都是 99.9%。整體可用性大約多少？跟 flaky test 有什麼相同？"
+>
+
+約 `0.999^30 ≈ 97%`，每月約 21.6 小時不可用。相同點是串聯的獨立機率相乘，個別看都很好，整體卻很差。解法也類似：減少依賴、讓非關鍵依賴可降級，以及有限度的重試，並留意重試會放大負載。
+
+</R>
+
+<R
+  id="CI-52"
+  from="CI-02"
+  q="線上服務的 HPA 上限足夠，但每天中午仍會逾時三分鐘。用 runner 排隊的思路分析。"
+>
+
+擴展有延遲鏈：指標收集、HPA 決策、節點啟動、映像下載、程式暖機。流量上升比這條鏈快，就會逾時。可預期的尖峰應該提早用排程擴容，並縮短鏈中最慢的一段。看平均使用率看不出這個問題。
+
+</R>
+
+<R
+  id="CI-53"
+  from="CI-05"
+  q="公司提供內部的 Jupyter 平台，使用者能執行任意 Python，Pod 使用同一個 ServiceAccount。風險跟 CI runner 有何相同？"
+>
+
+都是「讓使用者執行任意程式碼的共用平台」。使用者能取得 ServiceAccount token、連到 metadata endpoint 與內網。控制也相同：每人獨立且最小權限的身分、封鎖 metadata、限制 egress、沙箱或獨立節點池，以及不掛載不需要的 token。
+
+</R>
+
+## 參考資料
+
+- [Actions Runner Controller](https://docs.github.com/en/actions/concepts/runners/actions-runner-controller)、[Dependency caching](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
+- [Secure use reference](https://docs.github.com/en/actions/reference/security/secure-use)、[Securely using pull_request_target](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+- [Google Testing Blog：Flaky Tests at Google](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)
